@@ -1,0 +1,364 @@
+/// Unit and integration tests for accounts, Argon2id passwords, SQLite sessions, ACL, admin actions,
+/// and Git smart HTTP Basic Auth.
+namespace blit
+
+priv fn session_cookie_pair(res: http.TestRes) -> str {
+    let raw: str = (res.header("Set-Cookie") ?? "").to_owned()
+    let semi: u64 = std.bytes.find_byte(raw, 0u64, raw.len(), ';')
+    if semi < raw.len() { raw[0u64..semi].clone() } else { raw }
+}
+
+priv fn post_form(target: str, body: str, cookie: str) -> http.TestReq {
+    let r: http.TestReq = http.TestReq.post(target)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body_text(body)
+    if cookie.len() > 0u64 {
+        return r.header("Cookie", cookie)
+    }
+    r
+}
+
+priv fn basic_header_value(user: str, pass: str) -> str {
+    let raw: Vec<u8> = std.bytes.of_str("${user}:${pass}")
+    "Basic ${std.enc.base64_str(raw.view_of(), .Standard)}"
+}
+
+priv fn git_with_basic(target: str, method_post: bool, user: str, pass: str) -> http.TestRes needs { http.App } {
+    let base: http.TestReq = if method_post { http.TestReq.post(target) } else { http.TestReq.get(target) }
+    http.call_req(base.header("Authorization", basic_header_value(user, pass)))
+}
+
+priv fn user_is_admin(name: str) -> bool needs { sql.Db } {
+    match db_user_by_name(name) {
+        .Some(u) => u.is_admin,
+        .None => false,
+    }
+}
+
+test "password hashing Basic credentials and input validators" {
+    provide { std.sys.Host } {
+        let h1: str = match hash_password("correct horse battery") {
+            .Some(h) => h,
+            .None => { assert false; "" },
+        }
+        let h2: str = match hash_password("correct horse battery") {
+            .Some(h) => h,
+            .None => { assert false; "" },
+        }
+        assert h1 != h2
+        assert verify_password("correct horse battery", h1)
+        assert verify_password("correct horse battery", h2)
+        assert !verify_password("wrong password", h1)
+        assert !verify_password("correct horse battery", "garbage")
+        assert !verify_password("correct horse battery", cat(["argon2id", "$", "m=99999999,t=2,p=1", "$", "abcd", "$", "efgh"]))
+        assert hash_password("short") is .None
+
+        assert valid_username("alice-1")
+        assert !valid_username("Alice")
+        assert !valid_username("-bad")
+        assert !valid_username("admin")
+        assert normalize_username("  Alice ") == "alice"
+        assert valid_repo_leaf("my-proj_1.2")
+        assert !valid_repo_leaf("../escape")
+        assert !valid_repo_leaf("a..b")
+        assert !valid_repo_leaf("x.git")
+
+        assert safe_next_path("/admin") == "/admin"
+        assert safe_next_path("//evil.example/x") == "/"
+        assert safe_next_path("https://evil.example") == "/"
+        assert safe_next_path("/\\evil.example") == "/"
+
+        let bh: str = basic_header_value("alice", "p:a:ss")
+        assert basic_credentials(bh) == .Some(("alice", "p:a:ss"))
+        assert basic_credentials("Basic !!!notbase64") is .None
+    }
+}
+
+test "registration sessions admin ACL private repos and smart HTTP push gates" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blit_auth_http")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fx: WebFixture = web_fixture(std.r#test.TempDir.path(tmp))?
+        provide { sql.sqlite.Memory } {
+            assert init_web_schema()
+            let cfg: WebConfig = web_test_config(fx.root)
+            provide { WebApp(cfg.clone()) } {
+                // Anonymous admin and repo-creation pages redirect to login.
+                let anon_admin: http.TestRes = http.call_req(http.TestReq.get("/admin"))
+                assert anon_admin.status == 303u16
+                assert (anon_admin.header("Location") ?? "").to_owned() == "/login?next=%2Fadmin"
+                let anon_toggle: http.TestRes = http.call_req(post_form("/admin/users/toggle", "user_id=1", ""))
+                assert anon_toggle.status == 303u16
+                assert db_user_count() == 0i64
+
+                // Anonymous push is refused before protocol handling, with Basic challenge.
+                let push_adv: http.TestRes = http.call_req(http.TestReq.get("/alpha.git/info/refs?service=git-receive-pack"))
+                assert push_adv.status == 401u16
+                assert (push_adv.header("WWW-Authenticate") ?? "").to_owned().contains("Basic")
+                let push_post: http.TestRes = http.call_req(http.TestReq.post("/alpha.git/git-receive-pack").body_bytes([]))
+                assert push_post.status == 401u16
+                // Public fetch remains open.
+                assert http.call_req(http.TestReq.get("/alpha.git/info/refs?service=git-upload-pack")).status == 200u16
+
+                // First user becomes site admin and gets a session cookie.
+                let reg_a: http.TestRes = http.call_req(post_form(
+                    "/register", "username=Alice&email=alice%40example.com&password=password123&confirm=password123", "",
+                ))
+                assert reg_a.status == 303u16
+                let alice_cookie: str = session_cookie_pair(reg_a)
+                assert alice_cookie.starts_with("blit_session=")
+                let alice_u: Option<AuthUser> = db_user_by_name("alice")
+                assert alice_u is .Some(u) && u.is_admin
+
+                let admin_page: http.TestRes = http.call_req(http.TestReq.get("/admin").header("Cookie", alice_cookie))
+                assert admin_page.status == 200u16
+                assert admin_page.body_text()?.contains("Administration")
+
+                // Alice creates a private repository on disk and in SQLite.
+                let new_priv: http.TestRes = http.call_req(post_form(
+                    "/repo/new", "name=Secret-Proj&description=Top+secret&private=1", alice_cookie,
+                ))
+                assert new_priv.status == 303u16
+                assert (new_priv.header("Location") ?? "").to_owned() == "/alice/secret-proj.git"
+                assert db_repo_by_slug("alice/secret-proj.git") is .Some(r) && r.private
+
+                // Anonymous cannot see the private repo in HTML, fetch, or dashboard.
+                assert http.call_req(http.TestReq.get("/alice/secret-proj.git")).status == 404u16
+                assert http.call_req(http.TestReq.get("/alice/secret-proj.git/info/refs?service=git-upload-pack")).status == 401u16
+                assert !http.call_req(http.TestReq.get("/")).body_text()?.contains("alice/secret-proj.git")
+                assert http.call_req(http.TestReq.get("/").header("Cookie", alice_cookie)).body_text()?.contains("alice/secret-proj")
+
+                // Register second user bob (non-admin).
+                let reg_b: http.TestRes = http.call_req(post_form(
+                    "/register", "username=bob&email=b%40example.com&password=bobpassword1&confirm=bobpassword1", "",
+                ))
+                assert reg_b.status == 303u16
+                let bob_cookie: str = session_cookie_pair(reg_b)
+                let bob_u: AuthUser = match db_user_by_name("bob") { .Some(u) => u, .None => { assert false; AuthUser { id: -1, name: "", email: "", is_admin: true } } }
+                assert !bob_u.is_admin
+
+                // Bob cannot open admin or change admin flags (toggle is a no-op for non-admin).
+                assert http.call_req(http.TestReq.get("/admin").header("Cookie", bob_cookie)).status == 403u16
+                let bob_toggle: http.TestRes = http.call_req(post_form(
+                    "/admin/users/toggle", "user_id=1", bob_cookie,
+                ))
+                assert bob_toggle.status == 403u16
+                assert user_is_admin("alice")
+                assert !user_is_admin("bob")
+
+                // Bob cannot read alice's private repo or push to it; Basic passwords enforced.
+                assert http.call_req(http.TestReq.get("/alice/secret-proj.git").header("Cookie", bob_cookie)).status == 404u16
+                assert git_with_basic("/alice/secret-proj.git/info/refs?service=git-receive-pack", false, "bob", "bobpassword1").status == 403u16
+                assert git_with_basic("/alice/secret-proj.git/info/refs?service=git-receive-pack", false, "alice", "wrongpass").status == 401u16
+                assert git_with_basic("/alice/secret-proj.git/info/refs?service=git-receive-pack", false, "alice", "password123").status == 200u16
+                // Alice (admin) can push to unowned legacy repo alpha.git; bob cannot.
+                assert git_with_basic("/alpha.git/info/refs?service=git-receive-pack", false, "alice", "password123").status == 200u16
+                assert git_with_basic("/alpha.git/info/refs?service=git-receive-pack", false, "bob", "bobpassword1").status == 403u16
+
+                // Cross-origin POST from another site is refused.
+                let xsite: http.TestRes = http.call_req(
+                    http.TestReq.post("/repo/new")
+                        .header("Content-Type", "application/x-www-form-urlencoded")
+                        .header("Origin", "https://evil.example")
+                        .header("Cookie", alice_cookie)
+                        .body_text("name=evil"),
+                )
+                assert xsite.status == 403u16
+
+                // Logout revokes the server-side session row.
+                let out_res: http.TestRes = http.call_req(post_form("/logout", "", alice_cookie))
+                assert out_res.status == 303u16
+                assert http.call_req(http.TestReq.get("/admin").header("Cookie", alice_cookie)).status == 303u16
+
+                // Re-login with open-redirect attempt -> normalized to `/`.
+                let bad_login: http.TestRes = http.call_req(post_form(
+                    "/login", "username=alice&password=badpassword&next=", "",
+                ))
+                assert bad_login.status == 401u16
+                let good_login: http.TestRes = http.call_req(post_form(
+                    "/login", "username=alice&password=password123&next=%2F%2Fevil.example", "",
+                ))
+                assert good_login.status == 303u16
+                assert (good_login.header("Location") ?? "").to_owned() == "/"
+            }
+        }
+    }
+}
+
+test "admin can promote another user and cannot demote self; disable_registration keeps first bootstrap" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blit_auth_admin")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fx: WebFixture = web_fixture(std.r#test.TempDir.path(tmp))?
+        let mut_s: WebConfig = web_test_config(fx.root)
+        mut_s.disable_registration = true
+        provide { sql.sqlite.Memory, WebApp(mut_s) } {
+            assert init_web_schema()
+            // With zero users, first registration is still allowed to bootstrap admin.
+            let r1: http.TestRes = http.call_req(post_form(
+                "/register", "username=rootadmin&password=rootpassword&confirm=rootpassword", "",
+            ))
+            assert r1.status == 303u16
+            assert user_is_admin("rootadmin")
+            // After admin exists, self-registration is refused.
+            assert http.call_req(http.TestReq.get("/register")).status == 403u16
+            let r2: http.TestRes = http.call_req(post_form(
+                "/register", "username=second&password=secondpass1&confirm=secondpass1", "",
+            ))
+            assert r2.status == 403u16
+            assert db_user_count() == 1i64
+
+            // Admin can promote via direct db helper; self-revocation is refused.
+            let created: Option<AuthUser> = db_create_user("second", "", "secondpass1")
+            assert created is .Some(u) && !u.is_admin
+            let uid: i64 = match created { .Some(u) => u.id, .None => 0i64 }
+            assert db_set_admin(uid, true)
+            assert user_is_admin("second")
+
+            // Revoking rootadmin leaves second as sole admin; last-admin demotion is refused.
+            let root_id: i64 = match db_user_by_name("rootadmin") { .Some(u) => u.id, .None => -1i64 }
+            assert db_set_admin(root_id, false)
+            assert !db_set_admin(uid, false)
+            assert user_is_admin("second")
+
+            // Self-demotion through the HTTP admin handler is refused too.
+            let self_demote: http.Response = handle_admin_toggle("user_id=${uid}", db_user_by_name("second"))
+            assert self_demote.status == 200u16
+            assert user_is_admin("second")
+        }
+    }
+}
+
+priv fn git_exit_code(args: [str]) -> u8 needs { std.sys.Process, std.sys.Env } {
+    let full: Vec<str> = ["git", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"]
+    for a in args {
+        full.push(a.clone())
+    }
+    let cmd: std.sys.Command = std.sys.argv_command(full)
+    let path_env: str = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+    cmd.env = .Some([
+        "PATH=${path_env}", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_AUTHOR_NAME=Push Tester", "GIT_AUTHOR_EMAIL=push@example.com",
+        "GIT_COMMITTER_NAME=Push Tester", "GIT_COMMITTER_EMAIL=push@example.com",
+        "GIT_TERMINAL_PROMPT=0",
+    ])
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    let out: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        _ => return 1u8,
+    }
+    if out.status is .Code(c) { c } else { 1u8 }
+}
+
+test "live server enforces real git push Basic Auth and persists accounts in SQLite" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("blit_auth_live_push")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = std.r#test.TempDir.path(tmp)
+        let repos_root: str = std.path.join(base, "repos")
+        std.sys.Fs.make_dir_all(repos_root.clone())?
+        let _alpha: str = fixture_one_repo(repos_root.clone(), std.path.join(base, "alpha-work"), "alpha.git")?
+        let proj_path: str = std.path.join(repos_root.clone(), "alice/proj.git")
+        let db_path: str = std.path.join(base, "blit-live.db")
+
+        // First scope: create file DB, users, and owned bare repo.
+        provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+            assert init_web_schema()
+            let au: AuthUser = match db_create_user("alice", "alice@example.com", "alicepass123") {
+                .Some(u) => u,
+                .None => { assert false; return }
+            }
+            assert au.is_admin
+            let bu: AuthUser = match db_create_user("bob", "bob@example.com", "bobpass1234") {
+                .Some(u) => u,
+                .None => { assert false; return }
+            }
+            assert !bu.is_admin
+            let _bare: git.Repo = git.init_bare(proj_path.clone(), .Sha1)?
+            assert db_insert_repo(au.id, "alice/proj.git", "proj", "", false)
+        }
+
+        // File on disk is a real SQLite 3 database.
+        let head_bytes: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(db_path.clone(), 1_048_576u64)?
+        let hb: [u8] = head_bytes.view_of()
+        assert std.text.from_utf8_lossy(hb[0u64..15u64]) == "SQLite format 3"
+
+        // Prepare all filesystem paths and the local commit BEFORE spawning the server fork so
+        // the linear task inside `scope` has no early-exit `?` path.
+        let work: str = std.path.join(base, "push-src")
+        std.sys.Fs.make_dir_all(work.clone())?
+        let _i: u8 = git_exit_code(["init", "-q", "-b", "main", work.clone()])
+        std.sys.Fs.write_atomic(std.path.join(work.clone(), "file.txt"), std.bytes.of_str("hello push\n").view_of())?
+        let _a: u8 = git_exit_code(["-C", work.clone(), "add", "file.txt"])
+        let _c: u8 = git_exit_code(["-C", work.clone(), "commit", "-qm", "push commit"])
+        let srv_root: str = repos_root.clone()
+        let srv_db: str = db_path.clone()
+
+        let ok: bool = scope {
+            let listener: std.os.Fd = http.listen(0u16)?
+            let port: u16 = try {
+                std.sys.Net.local_port(listener)?
+            } catch {
+                e => {
+                    std.sys.Net.close_quiet(move listener)
+                    fail e
+                }
+            }
+            let stopping: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+            let srv_task = fork {
+                let srv_cfg: WebConfig = WebConfig.new(srv_root)
+                let _ran: bool = try {
+                    provide { sql.sqlite.Open(srv_db.clone(), .{}), WebApp(srv_cfg) } {
+                        if init_web_schema() {
+                            try {
+                                http.serve_on(listener, http.ServeOptions { tick_ms: .Some(2), drain_ms: 50 }, |_ms: u64| -> http.TickAction {
+                                    if std.sync.Atomic.load(stopping, std.sync.Ordering.Acquire) {
+                                        http.TickAction.Stop
+                                    } else {
+                                        http.TickAction.Continue
+                                    }
+                                })?
+                                true
+                            } catch {
+                                _ => false
+                            }
+                        } else { false }
+                    }
+                } catch {
+                    _ => false,
+                }
+            }
+
+            let host_base: str = "http://127.0.0.1:${port}"
+            let anon_push: u8 = git_exit_code(["-C", work.clone(), "push", "${host_base}/alpha.git", "main:refs/heads/anon"])
+            let wrong_pw: u8 = git_exit_code(["-C", work.clone(), "push", "http://alice:wrongpw@127.0.0.1:${port}/alice/proj.git", "main:main"])
+            let bob_denied: u8 = git_exit_code(["-C", work.clone(), "push", "http://bob:bobpass1234@127.0.0.1:${port}/alice/proj.git", "main:main"])
+            let admin_ok: u8 = git_exit_code(["-C", work.clone(), "push", "http://alice:alicepass123@127.0.0.1:${port}/alice/proj.git", "main:main"])
+            // Public anonymous clone/fetch still succeeds over the same server.
+            let pub_clone: u8 = git_exit_code(["clone", "-q", "${host_base}/alpha.git", std.path.join(base, "pub-clone")])
+
+            std.sync.Atomic.store(stopping, true, std.sync.Ordering.Release)
+            srv_task.join_ok()
+            std.sys.Net.close_quiet(move listener)
+            anon_push != 0u8 && wrong_pw != 0u8 && bob_denied != 0u8 && admin_ok == 0u8 && pub_clone == 0u8
+        }
+        assert ok
+
+        // Reopen the on-disk SQLite file: accounts, sessions store schema, and repo rows survived.
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            assert init_web_schema()
+            assert db_user_count() == 2i64
+            assert verify_user_password("alice", "alicepass123") is .Some(_)
+            assert verify_user_password("alice", "wrongpw") is .None
+            assert db_repo_by_slug("alice/proj.git") is .Some(_)
+            let proj_repo: git.Repo = git.open_bare(proj_path)?
+            let head_oid: git.Oid = git.refs.resolve_ref(proj_repo, "refs/heads/main")?
+            assert head_oid.to_hex().len() > 0u64
+        }
+    }
+}

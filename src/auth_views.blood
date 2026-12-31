@@ -1,0 +1,343 @@
+/// HTTP session, Basic Auth, login/register/logout/new-repository/admin pages, and Git smart HTTP
+/// authorization gates. All database reads/writes use the `sql.Db` service (`sql.sqlite`).
+namespace blit
+
+priv fn session_cookie_line(token: str, secure: bool, max_age: u64) -> Option<str> {
+    http.Cookie.format(SESSION_COOKIE, token, http.CookieOptions {
+        secure: secure,
+        http_only: true,
+        same_site: .Lax,
+        path: "/",
+        max_age: .Some(max_age),
+    })
+}
+
+priv fn redirect_with_cookie(location: str, cookie: Option<str>) -> http.Response {
+    let target: str = safe_next_path(location)
+    let r: http.Response = http.Response.status(303u16).with_header("Location", target).with_header("Cache-Control", "no-store")
+    if cookie is .Some(c) {
+        return r.with_added_header("Set-Cookie", c)
+    }
+    r
+}
+
+priv fn cookie_value(cookie_header: str, name: str) -> Option<str> {
+    if cookie_header.len() == 0u64 {
+        return .None
+    }
+    http.Cookie.get(cookie_header, name)
+}
+
+/// Resolves the current user from HTTP Basic credentials (for Git and API clients) or the signed
+/// session cookie token (for browser pages). Invalid explicit Basic credentials never fall back
+/// to a session cookie.
+pub fn current_user_for_request(mut req: http.Request) -> Option<AuthUser> needs { sql.Db, std.sys.Clock } {
+    if req.header("Authorization") is .Some(h) {
+        if basic_credentials(h) is .Some((name, pass)) {
+            return verify_user_password(name, pass)
+        }
+        return .None
+    }
+    let ch: str = req.header("Cookie") ?? ""
+    if cookie_value(ch, SESSION_COOKIE) is .Some(tok) {
+        return user_for_token(tok)
+    }
+    .None
+}
+
+priv struct GitSmartGate {
+    pub repo_rel: str
+    pub is_push: bool
+}
+
+priv fn git_gate_for(raw_path: str, query: str, is_post: bool) -> Option<GitSmartGate> {
+    let path: str = ""
+    std.enc.push_percent_decode_lossy(mut path, raw_path)
+    if !is_post && std.text.ends_with(path, "/info/refs") {
+        let svc: str = query_param(query, "service")
+        if svc == "git-upload-pack" || svc == "git-receive-pack" {
+            let mut_rel: str = path[0u64..path.len() - 10u64].clone()
+            while mut_rel.len() > 0u64 && mut_rel.byte(0u64) == '/' {
+                mut_rel = mut_rel[1u64..mut_rel.len()].clone()
+            }
+            return .Some(GitSmartGate { repo_rel: mut_rel, is_push: svc == "git-receive-pack" })
+        }
+    }
+    if is_post && std.text.ends_with(path, "/git-receive-pack") {
+        let mut_rel: str = path[0u64..path.len() - 17u64].clone()
+        while mut_rel.len() > 0u64 && mut_rel.byte(0u64) == '/' {
+            mut_rel = mut_rel[1u64..mut_rel.len()].clone()
+        }
+        return .Some(GitSmartGate { repo_rel: mut_rel, is_push: true })
+    }
+    if is_post && std.text.ends_with(path, "/git-upload-pack") {
+        let mut_rel: str = path[0u64..path.len() - 16u64].clone()
+        while mut_rel.len() > 0u64 && mut_rel.byte(0u64) == '/' {
+            mut_rel = mut_rel[1u64..mut_rel.len()].clone()
+        }
+        return .Some(GitSmartGate { repo_rel: mut_rel, is_push: false })
+    }
+    .None
+}
+
+priv fn git_auth_response(status: u16, message: str) -> http.Response {
+    let r: http.Response = http.Response.text(status, message.clone()).with_content_type("text/plain; charset=utf-8")
+    if status == 401u16 {
+        return r.with_header("WWW-Authenticate", "Basic realm=\"Blit\"").with_header("Cache-Control", "no-store")
+    }
+    r
+}
+
+/// Enforces push/read permissions before `gitserver.handle_smart_http` runs. Returns `.Some`
+/// only when the caller is denied; `.None` means either not a smart HTTP endpoint or authorized.
+pub fn check_git_smart_auth(mut req: http.Request, viewer: Option<AuthUser>) -> Option<http.Response> needs { sql.Db } {
+    let raw_path: str = std.text.from_utf8_lossy(req.path())
+    let query: str = std.text.from_utf8_lossy(req.query())
+    let gate_opt: Option<GitSmartGate> = git_gate_for(raw_path, query, req.method() is .Post)
+    let .Some(g) = gate_opt else { return .None }
+    let rec: Option<RepoAuthRow> = db_repo_by_slug(g.repo_rel)
+    if g.is_push {
+        if viewer is .None {
+            return .Some(git_auth_response(401u16, "Authentication required to push"))
+        }
+        if !can_push_repo(viewer, rec) {
+            return .Some(git_auth_response(403u16, "Push denied: repository write access required"))
+        }
+        return .None
+    }
+    if !can_read_repo(viewer, rec) {
+        if viewer is .None {
+            return .Some(git_auth_response(401u16, "Authentication required to fetch this private repository"))
+        }
+        return .Some(git_auth_response(403u16, "Read denied: private repository"))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pages
+// ---------------------------------------------------------------------------------------------
+
+priv fn auth_page_wrap(status: u16, title: str, inner: str, viewer: Option<AuthUser>) -> http.Response {
+    html_response(status, title, "<div class=\"auth-wrap\"><div class=\"card\">${inner}</div></div>", "", viewer)
+        .with_header("Cache-Control", "no-store")
+}
+
+pub fn render_login_page(viewer: Option<AuthUser>, next_target: str, error_msg: str, status: u16) -> http.Response {
+    let alert: str = if error_msg.len() > 0u64 { "<div class=\"alert-error\">${escape_html(error_msg)}</div>" } else { "" }
+    let inner: str = cat([
+        "<div class=\"card-header\"><h3>Sign in to Blit</h3></div><div class=\"card-body\">", alert,
+        "<form method=\"post\" action=\"/login\">",
+        "<input type=\"hidden\" name=\"next\" value=\"", escape_html(next_target), "\">",
+        "<label class=\"form-label\">Username<input class=\"form-input\" type=\"text\" name=\"username\" required autofocus autocomplete=\"username\"></label>",
+        "<label class=\"form-label\">Password<input class=\"form-input\" type=\"password\" name=\"password\" required autocomplete=\"current-password\"></label>",
+        "<div class=\"form-actions\"><button class=\"btn btn-primary\" type=\"submit\">Sign in</button> <a class=\"btn\" href=\"/register\">Create an account</a></div>",
+        "</form></div>",
+    ])
+    auth_page_wrap(status, "Sign in", inner, viewer)
+}
+
+pub fn render_register_page(viewer: Option<AuthUser>, error_msg: str, status: u16, name_val: str, email_val: str) -> http.Response needs { sql.Db } {
+    let alert: str = if error_msg.len() > 0u64 { "<div class=\"alert-error\">${escape_html(error_msg)}</div>" } else { "" }
+    let hint: str = if db_user_count() == 0i64 {
+        "<div class=\"alert-info\">First account created becomes the site administrator.</div>"
+    } else { "" }
+    let inner: str = cat([
+        "<div class=\"card-header\"><h3>Create an account</h3></div><div class=\"card-body\">", hint, alert,
+        "<form method=\"post\" action=\"/register\">",
+        "<label class=\"form-label\">Username <span class=\"muted small\">(lowercase letters, digits, hyphens)</span><input class=\"form-input\" type=\"text\" name=\"username\" value=\"", escape_html(name_val), "\" required autofocus maxlength=\"39\" autocomplete=\"username\"></label>",
+        "<label class=\"form-label\">Email <span class=\"muted\">(optional)</span><input class=\"form-input\" type=\"email\" name=\"email\" value=\"", escape_html(email_val), "\" maxlength=\"254\" autocomplete=\"email\"></label>",
+        "<label class=\"form-label\">Password <span class=\"muted small\">(at least 8 characters)</span><input class=\"form-input\" type=\"password\" name=\"password\" required minlength=\"8\" autocomplete=\"new-password\"></label>",
+        "<label class=\"form-label\">Confirm password<input class=\"form-input\" type=\"password\" name=\"confirm\" required minlength=\"8\" autocomplete=\"new-password\"></label>",
+        "<div class=\"form-actions\"><button class=\"btn btn-primary\" type=\"submit\">Register</button> <a class=\"btn\" href=\"/login\">Already registered</a></div>",
+        "</form></div>",
+    ])
+    auth_page_wrap(status, "Register", inner, viewer)
+}
+
+pub fn render_new_repo_page(viewer: Option<AuthUser>, error_msg: str, status: u16, name_val: str, desc_val: str, private_val: bool) -> http.Response {
+    if viewer is .None {
+        return redirect_with_cookie("/login?next=%2Frepo%2Fnew", .None)
+    }
+    let alert: str = if error_msg.len() > 0u64 { "<div class=\"alert-error\">${escape_html(error_msg)}</div>" } else { "" }
+    let checked: str = if private_val { " checked" } else { "" }
+    let inner: str = cat([
+        "<div class=\"card-header\"><h3>New repository</h3></div><div class=\"card-body\">", alert,
+        "<form method=\"post\" action=\"/repo/new\">",
+        "<label class=\"form-label\">Repository name<input class=\"form-input\" type=\"text\" name=\"name\" value=\"", escape_html(name_val), "\" required maxlength=\"100\" autofocus></label>",
+        "<label class=\"form-label\">Description<input class=\"form-input\" type=\"text\" name=\"description\" value=\"", escape_html(desc_val), "\" maxlength=\"500\"></label>",
+        "<label class=\"checkbox-label\"><input type=\"checkbox\" name=\"private\" value=\"1\"", checked, "> Private repository <span class=\"muted small\">(only you and site admins can view or push)</span></label>",
+        "<div class=\"form-actions\"><button class=\"btn btn-primary\" type=\"submit\">Create repository</button></div>",
+        "</form></div>",
+    ])
+    auth_page_wrap(status, "New repository", inner, viewer)
+}
+
+pub fn render_admin_page(viewer: Option<AuthUser>, notice: str) -> http.Response needs { sql.Db } {
+    if viewer is .None {
+        return redirect_with_cookie("/login?next=%2Fadmin", .None)
+    }
+    if viewer is .Some(u) && !u.is_admin {
+        return error_page(403u16, "Admin access required", "Only site administrators can open the admin dashboard.", viewer)
+    }
+    let .Some(admin) = viewer else { return error_page(401u16, "Sign in required", "Sign in required.") }
+    let users: Vec<AuthUser> = db_list_users()
+    let rows: str = ""
+    for item in users {
+        let badge: str = if item.is_admin { " <span class=\"badge badge-green\">admin</span>" } else { "" }
+        let action_html: str = ""
+        if item.id == admin.id {
+            action_html.push("<span class=\"small muted\">(you)</span>")
+        } else {
+            let label: str = if item.is_admin { "Revoke admin" } else { "Make admin" }
+            action_html.push("<form method=\"post\" action=\"/admin/users/toggle\" class=\"inline-form\"><input type=\"hidden\" name=\"user_id\" value=\"${item.id}\"><button class=\"btn\" type=\"submit\">${label}</button></form>")
+        }
+        rows.push("<tr><td class=\"mono\">${item.id}</td><td><strong>${escape_html(item.name)}</strong>${badge}</td><td>${escape_html(item.email)}</td><td>${action_html}</td></tr>")
+    }
+    let note: str = if notice.len() > 0u64 { "<div class=\"alert-info\">${escape_html(notice)}</div>" } else { "" }
+    let body: str = cat([
+        "<div class=\"page-head\"><h1>Administration</h1><p>Manage user accounts and site privileges</p></div>",
+        note,
+        "<div class=\"card\"><div class=\"card-header\"><h3>Users</h3></div><table><thead><tr><th>ID</th><th>Username</th><th>Email</th><th>Actions</th></tr></thead><tbody>",
+        rows, "</tbody></table></div>",
+    ])
+    html_response(200u16, "Admin", body, "", viewer).with_header("Cache-Control", "no-store")
+}
+
+// ---------------------------------------------------------------------------------------------
+// POST handlers
+// ---------------------------------------------------------------------------------------------
+
+priv fn form_str(pairs: [(str, str)], key: str) -> str {
+    http.Form.get_cloned(pairs, key) ?? ""
+}
+
+pub fn handle_login_post(body: str, secure_cookies: bool, viewer: Option<AuthUser>) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock } {
+    let pairs: Vec<(str, str)> = http.Form.parse(body)
+    let name: str = form_str(pairs.view_of(), "username")
+    let pass: str = form_str(pairs.view_of(), "password")
+    let next: str = safe_next_path(form_str(pairs.view_of(), "next"))
+    let user_opt: Option<AuthUser> = verify_user_password(name, pass)
+    let .Some(u) = user_opt else {
+        return render_login_page(viewer, next, "Invalid username or password.", 401u16)
+    }
+    let tok: Option<str> = create_session(u.id)
+    let .Some(token) = tok else {
+        return render_login_page(viewer, next, "Could not create a session; try again.", 500u16)
+    }
+    redirect_with_cookie(next, session_cookie_line(token, secure_cookies, SESSION_TTL_SECS.to_u64()))
+}
+
+pub fn handle_register_post(site: WebConfig, body: str, viewer: Option<AuthUser>) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock } {
+    if site.disable_registration && db_user_count() > 0i64 {
+        return error_page(403u16, "Registration disabled", "Self-registration is disabled on this server. Ask an administrator to create an account.", viewer)
+    }
+    let pairs: Vec<(str, str)> = http.Form.parse(body)
+    let username: str = normalize_username(form_str(pairs.view_of(), "username"))
+    let email: str = form_str(pairs.view_of(), "email")
+    let pass: str = form_str(pairs.view_of(), "password")
+    let confirm: str = form_str(pairs.view_of(), "confirm")
+    if !valid_username(username) {
+        return render_register_page(viewer, "Username must be 1-39 lowercase letters, digits, or hyphens (not a reserved name).", 400u16, username, email)
+    }
+    if pass.len() < 8u64 {
+        return render_register_page(viewer, "Password must be at least 8 characters.", 400u16, username, email)
+    }
+    if pass != confirm {
+        return render_register_page(viewer, "Passwords do not match.", 400u16, username, email)
+    }
+    let user_opt: Option<AuthUser> = db_create_user(username, email, pass)
+    let .Some(u) = user_opt else {
+        return render_register_page(viewer, "Could not create account (username may already be taken).", 409u16, username, email)
+    }
+    let tok: Option<str> = create_session(u.id)
+    let .Some(token) = tok else {
+        return render_login_page(viewer, "/", "Account created; please sign in.", 200u16)
+    }
+    redirect_with_cookie("/", session_cookie_line(token, site.secure_cookies, SESSION_TTL_SECS.to_u64()))
+}
+
+pub fn handle_logout_post(cookie_header: str, secure_cookies: bool, viewer: Option<AuthUser>) -> http.Response needs { sql.Db } {
+    if cookie_value(cookie_header, SESSION_COOKIE) is .Some(tok) {
+        delete_session(tok)
+    }
+    redirect_with_cookie("/", session_cookie_line("", secure_cookies, 0u64))
+}
+
+pub fn handle_admin_toggle(body: str, viewer: Option<AuthUser>) -> http.Response needs { sql.Db } {
+    if viewer is .None {
+        return redirect_with_cookie("/login?next=%2Fadmin", .None)
+    }
+    if viewer is .Some(u) && !u.is_admin {
+        return error_page(403u16, "Admin access required", "Only site administrators can change user privileges.", viewer)
+    }
+    let pairs: Vec<(str, str)> = http.Form.parse(body)
+    let id_text: str = form_str(pairs.view_of(), "user_id")
+    let target_id: i64 = try {
+        let n: u64 = std.num.parse_u64(id_text)?
+        if n > 9_223_372_036_854_775_807u64 { 0i64 } else { n.to_i64() }
+    } catch {
+        _ => 0i64,
+    }
+    if target_id > 0i64 {
+        if db_user_by_id(target_id) is .Some(target) {
+            if viewer is .Some(vu) && target.id == vu.id && target.is_admin {
+                return render_admin_page(viewer, "You cannot revoke your own admin privilege.")
+            }
+            let _ = db_set_admin(target_id, !target.is_admin)
+        }
+    }
+    redirect_with_cookie("/admin", .None)
+}
+
+pub fn handle_create_repo(site: WebConfig, body: str, viewer: Option<AuthUser>) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock } {
+    let .Some(u) = viewer else {
+        return redirect_with_cookie("/login?next=%2Frepo%2Fnew", .None)
+    }
+    let pairs: Vec<(str, str)> = http.Form.parse(body)
+    let name: str = ascii_lower(form_str(pairs.view_of(), "name").trim().clone())
+    let desc: str = form_str(pairs.view_of(), "description").trim().clone()
+    let priv_raw: str = form_str(pairs.view_of(), "private")
+    let is_private: bool = priv_raw == "1" || priv_raw == "on" || priv_raw == "true"
+    if !valid_repo_leaf(name) {
+        return render_new_repo_page(viewer, "Invalid repository name (use letters, digits, '.', '_' or '-'; do not end in .git).", 400u16, name, desc, is_private)
+    }
+    if desc.len() > 500u64 {
+        return render_new_repo_page(viewer, "Description must be 500 characters or fewer.", 400u16, name, desc, is_private)
+    }
+    let slug: str = "${u.name}/${name}.git"
+    let abs_root: str = try {
+        std.sys.Fs.resolve(site.git.project_root)?
+    } catch {
+        _ => return render_new_repo_page(viewer, "Repository root directory does not exist.", 500u16, name, desc, is_private),
+    }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let owner_dir: str = std.path.join_in(flavor, abs_root, u.name.clone())
+    let disk_path: str = std.path.join_in(flavor, owner_dir, "${name}.git")
+    let head_path: str = std.path.join_in(flavor, disk_path.clone(), "HEAD")
+    let disk_exists: bool = try {
+        std.sys.Fs.exists(head_path)?
+    } catch {
+        _ => false,
+    }
+    if disk_exists || db_repo_by_slug(slug) is .Some(_) {
+        return render_new_repo_page(viewer, "A repository with that name already exists.", 409u16, name, desc, is_private)
+    }
+    let _created: git.Repo = try {
+        git.init_bare(disk_path.clone(), .Sha1)?
+    } catch {
+        _ => return render_new_repo_page(viewer, "Could not create the bare Git repository directory.", 500u16, name, desc, is_private),
+    }
+    if desc.len() > 0u64 {
+        let _ = try {
+            std.sys.Fs.write_atomic(std.path.join_in(flavor, disk_path.clone(), "description"), std.bytes.of_str(desc).view_of())?
+            true
+        } catch {
+            _ => false,
+        }
+    }
+    if !db_insert_repo(u.id, slug.clone(), name, desc, is_private) {
+        return render_new_repo_page(viewer, "Repository directory created, but registering it in SQLite failed.", 500u16, name, desc, is_private)
+    }
+    redirect_with_cookie(repo_base_href(slug), .None)
+}

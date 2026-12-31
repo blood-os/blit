@@ -8,6 +8,8 @@ pub struct WebConfig {
     pub git: gitserver.Config
     pub title: str = "Blit"
     pub max_file_bytes: u64 = 2_097_152u64
+    pub disable_registration: bool = false
+    pub secure_cookies: bool = false
 }
 
 /// Default web configuration rooted at `project_root`.
@@ -436,7 +438,18 @@ priv fn summarize_repo(slug: str, repo: git.Repo) -> RepoSummary needs { std.sys
     }
 }
 
-priv fn scan_repos_dir(rel_dir: str, depth: u64, root: str, mut out: Vec<RepoSummary>) needs { std.sys.Fs } {
+priv fn push_visible_summary(move s: RepoSummary, rows: [RepoAuthRow], viewer: Option<AuthUser>, mut out: Vec<RepoSummary>) {
+    let rec: Option<RepoAuthRow> = find_repo_row(rows, s.slug)
+    if !can_read_repo(viewer, rec) {
+        return
+    }
+    if rec is .Some(r) {
+        s.description = r.description.clone()
+    }
+    out.push(s)
+}
+
+priv fn scan_repos_dir(rel_dir: str, depth: u64, root: str, viewer: Option<AuthUser>, rows: [RepoAuthRow], mut out: Vec<RepoSummary>) needs { std.sys.Fs } {
     if out.len() >= 2_000u64 || depth > 3u64 {
         return
     }
@@ -461,18 +474,19 @@ priv fn scan_repos_dir(rel_dir: str, depth: u64, root: str, mut out: Vec<RepoSum
         let child_rel: str = if rel_dir.len() == 0u64 { e.name.clone() } else { "${rel_dir}/${e.name}" }
         let child_abs: str = std.path.join(abs_dir, e.name)
         if open_repo_exact(child_abs) is .Some(repo) {
-            out.push(summarize_repo(child_rel, repo))
+            push_visible_summary(move summarize_repo(child_rel, repo), rows, viewer, mut out)
             continue
         }
         if depth < 2u64 {
-            scan_repos_dir(child_rel, depth + 1u64, root, mut out)
+            scan_repos_dir(child_rel, depth + 1u64, root, viewer, rows, mut out)
         }
     }
 }
 
-priv fn collect_repo_summaries(root: str) -> Vec<RepoSummary> needs { std.sys.Fs } {
+priv fn collect_repo_summaries(root: str, viewer: Option<AuthUser>) -> Vec<RepoSummary> needs { std.sys.Fs, sql.Db } {
     let out: Vec<RepoSummary> = []
-    scan_repos_dir("", 0u64, root, mut out)
+    let rows: Vec<RepoAuthRow> = db_all_repo_rows()
+    scan_repos_dir("", 0u64, root, viewer, rows.view_of(), mut out)
     out.sort_by(|a: RepoSummary, b: RepoSummary| -> std.Ordering { a.slug.cmp(b.slug) })
     out
 }
@@ -546,9 +560,20 @@ priv fn locate_repo_in_segments(cfg: gitserver.Config, segs: [str]) -> Option<(u
 // HTML chrome and shared cards
 // ---------------------------------------------------------------------------------------------
 
-priv fn html_response(status: u16, title: str, body_html: str, active_nav: str) -> http.Response {
+priv fn html_response(status: u16, title: str, body_html: str, active_nav: str, viewer: Option<AuthUser>) -> http.Response {
     let search_placeholder: str = "Search repositories..."
     let explore_cls: str = if active_nav == "explore" { "active" } else { "" }
+    let viewer_nav: str = match viewer {
+        .Some(u) => {
+            let admin_link: str = if u.is_admin { "<a class=\"top-action\" href=\"/admin\">Admin</a>" } else { "" }
+            cat([
+                "<a class=\"top-action\" href=\"/repo/new\">+ New</a>", admin_link,
+                "<span class=\"nav-user\">", escape_html(u.name), "</span>",
+                "<form method=\"post\" action=\"/logout\" class=\"logout-form\"><button class=\"link-btn\" type=\"submit\">Sign out</button></form>",
+            ])
+        },
+        .None => "<div class=\"auth-nav\"><a class=\"top-action\" href=\"/login\">Sign in</a><a class=\"btn btn-primary small-btn\" href=\"/register\">Register</a></div>",
+    }
     let doc: str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
     let head_extra: str = cat([
         "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
@@ -562,7 +587,7 @@ priv fn html_response(status: u16, title: str, body_html: str, active_nav: str) 
         "<nav class=\"topnav\"><a class=\"", explore_cls, "\" href=\"/explore\">Explore</a></nav>",
         "<form class=\"search-form\" action=\"/explore\" method=\"get\">",
         "<input class=\"search-input\" type=\"search\" name=\"q\" placeholder=\"", search_placeholder, "\" aria-label=\"Search repositories\">",
-        "</form></div></header>",
+        "</form><div class=\"user-nav\">", viewer_nav, "</div></div></header>",
     ])
     let tail: str = "</main><footer class=\"footer\">Powered by Blit · Git-compatible repositories and smart HTTP</footer></body></html>"
     let full: str = cat([doc, head_extra, nav, "<main class=\"container\">", body_html.clone(), tail])
@@ -576,13 +601,13 @@ priv fn secure_headers(move r: http.Response) -> http.Response {
         .with_header("Content-Security-Policy", "default-src 'self'; script-src 'none'; style-src 'self'; img-src 'self' http: https: data:; object-src 'none'; base-uri 'none'")
 }
 
-priv fn error_page(status: u16, title: str, message: str) -> http.Response {
+priv fn error_page(status: u16, title: str, message: str, viewer: Option<AuthUser> = .None) -> http.Response {
     let body: str = cat([
         "<div class=\"card\"><div class=\"card-body\"><div class=\"page-head\">",
         "<h1>", escape_html(title), "</h1><p>", escape_html(message), "</p></div>",
         "<a class=\"btn\" href=\"/\">Back to repositories</a></div></div>",
     ])
-    html_response(status, title, body, "")
+    html_response(status, title, body, "", viewer)
 }
 
 priv fn not_found_repo() -> http.Response {
@@ -660,10 +685,10 @@ priv fn avatar_html(name: str) -> str {
 // Pages: dashboard, branches, tags, JSON API
 // ---------------------------------------------------------------------------------------------
 
-priv fn render_dashboard(cfg: gitserver.Config, query: str, host: str, explore: bool) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+priv fn render_dashboard(cfg: gitserver.Config, query: str, host: str, explore: bool, viewer: Option<AuthUser>) -> http.Response needs { std.sys.Fs, std.sys.Clock, sql.Db } {
     let q: str = query_param(query, "q").trim().clone()
     let ql: str = ascii_lower(q)
-    let all: Vec<RepoSummary> = collect_repo_summaries(cfg.project_root)
+    let all: Vec<RepoSummary> = collect_repo_summaries(cfg.project_root, viewer)
     let now_s: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
     let cards: str = ""
     let shown: u64 = 0u64
@@ -700,10 +725,10 @@ priv fn render_dashboard(cfg: gitserver.Config, query: str, host: str, explore: 
     } else {
         "<div class=\"repo-grid\">${cards}</div>"
     }
-    html_response(200u16, heading, "${body}${content}", if explore || q.len() > 0u64 { "explore" } else { "" })
+    html_response(200u16, heading, "${body}${content}", if explore || q.len() > 0u64 { "explore" } else { "" }, viewer)
 }
 
-priv fn render_branches_page(m: RepoMatch, host: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+priv fn render_branches_page(m: RepoMatch, host: str, viewer: Option<AuthUser>) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
     let now_s: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
     let head_branch: str = default_ref_name(m.repo)
     let names: Vec<str> = branch_names(m.repo)
@@ -743,10 +768,10 @@ priv fn render_branches_page(m: RepoMatch, host: str) -> http.Response needs { s
     } else { rows }
     let content: str = "<div class=\"card\"><div class=\"card-header\"><h3>Branches</h3></div><table><thead><tr><th>Branch</th><th>Commit</th><th>Summary</th><th>Updated</th></tr></thead><tbody>${body_rows}</tbody></table></div>"
     let header: str = repo_header_html(m.slug, m.repo, "branches", "", host)
-    html_response(200u16, "Branches · ${display_slug(m.slug)}", "${header}${content}", "")
+    html_response(200u16, "Branches · ${display_slug(m.slug)}", "${header}${content}", "", viewer)
 }
 
-priv fn render_tags_page(m: RepoMatch, host: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+priv fn render_tags_page(m: RepoMatch, host: str, viewer: Option<AuthUser>) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
     let now_s: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
     let refs: Vec<git.refs.Ref> = tag_refs(m.repo)
     let st: git.object.Store = try {
@@ -791,7 +816,7 @@ priv fn render_tags_page(m: RepoMatch, host: str) -> http.Response needs { std.s
     } else { rows }
     let content: str = "<div class=\"card\"><div class=\"card-header\"><h3>Tags</h3></div><table><thead><tr><th>Tag</th><th>Commit</th><th>Summary</th><th>Date</th></tr></thead><tbody>${body_rows}</tbody></table></div>"
     let header: str = repo_header_html(m.slug, m.repo, "tags", "", host)
-    html_response(200u16, "Tags · ${display_slug(m.slug)}", "${header}${content}", "")
+    html_response(200u16, "Tags · ${display_slug(m.slug)}", "${header}${content}", "", viewer)
 }
 
 priv fn render_raw_blob(m: RepoMatch, ref_name: str, rel_path: str, cfg: WebConfig) -> http.Response needs { std.sys.Fs } {
@@ -860,11 +885,7 @@ priv fn resolve_commit_oid(repo: git.Repo, mut store: git.object.Store, ref_name
 // Request dispatch and combined HTTP layer
 // ---------------------------------------------------------------------------------------------
 
-priv fn render_web(site: WebConfig, raw_path: str, query: str, host: str, method_is_post: bool) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
-    let segs_opt: Option<Vec<str>> = url_segments(raw_path)
-    let .Some(segs) = segs_opt else {
-        return not_found_page()
-    }
+priv fn render_web(site: WebConfig, raw_path: str, query: str, host: str, method_is_post: bool, body: str, cookie_header: str, viewer: Option<AuthUser>) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, sql.Db } {
     if raw_path == "/assets/style.css" {
         return http.Response.text(200u16, WEB_CSS.clone()).with_content_type("text/css; charset=utf-8")
     }
@@ -874,10 +895,10 @@ priv fn render_web(site: WebConfig, raw_path: str, query: str, host: str, method
     if raw_path == "/api/health" {
         return http.Response.json(200u16, RepoWebHealth { ok: true, service: "blit" })
     }
-    if raw_path == "/api/v1/repos" {
+    if raw_path == "/api/v1/repos" && !method_is_post {
         let q: str = ascii_lower(query_param(query, "q"))
         let origin: str = "http://${host}"
-        let summaries: Vec<RepoSummary> = collect_repo_summaries(site.git.project_root)
+        let summaries: Vec<RepoSummary> = collect_repo_summaries(site.git.project_root, viewer)
         let items: Vec<RepoWebInfo> = []
         for s in summaries {
             if q.len() > 0u64 && !std.text.contains(ascii_lower(s.slug), q) {
@@ -894,17 +915,63 @@ priv fn render_web(site: WebConfig, raw_path: str, query: str, host: str, method
         }
         return http.Response.json(200u16, RepoWebSearch { ok: true, data: items })
     }
+
+    if raw_path == "/login" {
+        if method_is_post {
+            return handle_login_post(body, site.secure_cookies, viewer)
+        }
+        return render_login_page(viewer, safe_next_path(query_param(query, "next")), "", 200u16)
+    }
+    if raw_path == "/register" {
+        if method_is_post {
+            return handle_register_post(site, body, viewer)
+        }
+        if site.disable_registration && db_user_count() > 0i64 {
+            return error_page(403u16, "Registration disabled", "Self-registration is disabled on this server.", viewer)
+        }
+        return render_register_page(viewer, "", 200u16, "", "")
+    }
+    if raw_path == "/logout" {
+        if !method_is_post {
+            return error_page(405u16, "Method not allowed", "Use the Sign out button to end your session.", viewer)
+        }
+        return handle_logout_post(cookie_header, site.secure_cookies, viewer)
+    }
+    if raw_path == "/admin" && !method_is_post {
+        return render_admin_page(viewer, query_param(query, "notice"))
+    }
+    if raw_path == "/admin/users/toggle" {
+        if method_is_post {
+            return handle_admin_toggle(body, viewer)
+        }
+        return error_page(405u16, "Method not allowed", "Use the admin form to change privileges.", viewer)
+    }
+    if raw_path == "/repo/new" {
+        if method_is_post {
+            return handle_create_repo(site, body, viewer)
+        }
+        return render_new_repo_page(viewer, "", 200u16, "", "", false)
+    }
     if method_is_post {
         return not_found_page()
     }
+
+    let segs_opt: Option<Vec<str>> = url_segments(raw_path)
+    let .Some(segs) = segs_opt else {
+        return not_found_page()
+    }
     if segs.len() == 0u64 {
-        return render_dashboard(site.git, query, host, false)
+        return render_dashboard(site.git, query, host, false, viewer)
     }
     if segs.len() == 1u64 && segs[0] == "explore" {
-        return render_dashboard(site.git, query, host, true)
+        return render_dashboard(site.git, query, host, true, viewer)
     }
     let located: Option<(u64, RepoMatch)> = locate_repo_in_segments(site.git, segs.view_of())
     let .Some((consumed, m)) = located else {
+        return not_found_repo()
+    }
+    let rec: Option<RepoAuthRow> = db_repo_by_slug(m.slug)
+    if !can_read_repo(viewer, rec) {
         return not_found_repo()
     }
     let rest: Vec<str> = []
@@ -913,19 +980,19 @@ priv fn render_web(site: WebConfig, raw_path: str, query: str, host: str, method
     }
     if rest.len() == 0u64 {
         let ref_name: str = default_ref_name(m.repo)
-        return render_source(m, ref_name, "", site, host)
+        return render_source(m, ref_name, "", site, host, viewer)
     }
     if rest[0] == "src" {
         if rest.len() == 1u64 {
             let ref_name: str = default_ref_name(m.repo)
-            return render_source(m, ref_name, "", site, host)
+            return render_source(m, ref_name, "", site, host, viewer)
         }
         let after: Vec<str> = []
         for i in 1u64..rest.len() {
             after.push(rest[i].clone())
         }
         let (ref_name, rel_path): (str, str) = split_ref_path(m.repo, after.view_of())
-        return render_source(m, ref_name, rel_path, site, host)
+        return render_source(m, ref_name, rel_path, site, host, viewer)
     }
     if rest[0] == "raw" && rest.len() >= 2u64 {
         let after: Vec<str> = []
@@ -938,22 +1005,23 @@ priv fn render_web(site: WebConfig, raw_path: str, query: str, host: str, method
     if rest[0] == "commits" {
         let ref_name: str = if rest.len() >= 2u64 { join_seg_range(rest.view_of(), 1u64, rest.len()) } else { default_ref_name(m.repo) }
         let page: u64 = query_u64(query, "page", 1u64)
-        return render_commits(m, ref_name, page, host)
+        return render_commits(m, ref_name, page, host, viewer)
     }
     if rest[0] == "commit" && rest.len() == 2u64 {
-        return render_commit_detail(m, rest[1].clone(), host)
+        return render_commit_detail(m, rest[1].clone(), host, viewer)
     }
     if rest[0] == "branches" && rest.len() == 1u64 {
-        return render_branches_page(m, host)
+        return render_branches_page(m, host, viewer)
     }
     if rest[0] == "tags" && rest.len() == 1u64 {
-        return render_tags_page(m, host)
+        return render_tags_page(m, host, viewer)
     }
     not_found_page()
 }
 
-/// Combined Blit web UI and Git smart HTTP `http.App` layer.
-pub layer WebApp(site: WebConfig): http.App needs { std.sys.Fs, std.sys.Clock } {
+/// Combined Blit web UI and Git smart HTTP `http.App` layer. Push and private-repo reads are
+/// authorized before Git protocol handlers run.
+pub layer WebApp(site: WebConfig): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, sql.Db } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/*rest", 0u32)?
         b.add(.Post, "/*rest", 1u32)?
@@ -962,14 +1030,34 @@ pub layer WebApp(site: WebConfig): http.App needs { std.sys.Fs, std.sys.Clock } 
         if http.unmatched_response(req) is .Some(res) {
             return res
         }
-        if gitserver.handle_smart_http(site.git, mut req) is .Some(res) {
-            return res
-        }
         let raw_path: str = std.text.from_utf8_lossy(req.path())
         let query: str = std.text.from_utf8_lossy(req.query())
         let host: str = req.header("Host") ?? "localhost"
         let is_post: bool = req.method() is .Post
-        return render_web(site, raw_path, query, host, is_post)
+        let is_git_post: bool = is_post && (std.text.ends_with(raw_path, "/git-upload-pack") || std.text.ends_with(raw_path, "/git-receive-pack"))
+        if is_post && !is_git_post {
+            if req.header("Origin") is .Some(origin) {
+                if origin != "http://${host}" && origin != "https://${host}" {
+                    return http.Response.text(403u16, "Cross-origin POST refused").with_content_type("text/plain; charset=utf-8")
+                }
+            }
+        }
+        let viewer: Option<AuthUser> = current_user_for_request(mut req)
+        if check_git_smart_auth(mut req, viewer) is .Some(denied) {
+            return denied
+        }
+        if gitserver.handle_smart_http(site.git, mut req) is .Some(res) {
+            return res
+        }
+        let body: str = if is_post {
+            try {
+                std.bytes.to_str(req.body_bytes())?
+            } catch {
+                _ => ""
+            }
+        } else { "" }
+        let cookie_h: str = req.header("Cookie") ?? ""
+        return render_web(site, raw_path, query, host, is_post, body, cookie_h, viewer)
     }
 }
 
@@ -991,11 +1079,24 @@ priv fn serve_web_loop(shown_host: str, bind_addr: u32, port: u16) -> u8 needs {
 }
 
 /// Builds the `WebApp` layer configuration for `blit serve` args (defaults used elsewhere).
-pub fn web_layer_config(root_arg: Option<str>, read_only: bool, is_serve: bool) -> WebConfig {
+pub fn web_layer_config(root_arg: Option<str>, read_only: bool, disable_registration: bool, is_serve: bool) -> WebConfig {
     let r: str = if is_serve { root_arg.clone() ?? "" } else { "" }
     let cfg: WebConfig = WebConfig.new(r)
     cfg.git.enable_receive_pack = if is_serve { !read_only } else { true }
+    cfg.disable_registration = if is_serve { disable_registration } else { false }
     cfg
+}
+
+/// SQLite database path `<project_root>/blit.db` for `blit serve`.
+pub fn web_db_path(root_arg: Option<str>) -> str needs { std.sys.Fs, std.sys.FsSys } {
+    let raw: str = root_arg.clone() ?? ""
+    let base: str = if raw.len() == 0u64 {
+        try { std.sys.cwd()? } catch { _ => "." }
+    } else {
+        raw
+    }
+    let resolved: str = try { std.sys.Fs.resolve(base)? } catch { _ => base }
+    std.path.join_in(std.path.host_flavor(), resolved, "blit.db")
 }
 
 /// `blit serve [--host ADDR] [--port PORT] [--root DIR] [--read-only]`

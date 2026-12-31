@@ -93,7 +93,8 @@ test "web dashboard lists repos, searches, and escapes untrusted HTML" {
         let tmp = std.r#test.TempDir.with_prefix("blit_web_dash")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let fx: WebFixture = web_fixture(std.r#test.TempDir.path(tmp))?
-        provide { WebApp(web_test_config(fx.root)) } {
+        provide { sql.sqlite.Memory, WebApp(web_test_config(fx.root)) } {
+            assert init_web_schema()
             let home: http.TestRes = http.call_req(http.TestReq.get("/"))
             assert home.status == 200u16
             let html: str = home.body_text()?
@@ -121,7 +122,8 @@ test "web source tree blob markdown readme raw and slash branch work" {
         let tmp = std.r#test.TempDir.with_prefix("blit_web_src")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let fx: WebFixture = web_fixture(std.r#test.TempDir.path(tmp))?
-        provide { WebApp(web_test_config(fx.root)) } {
+        provide { sql.sqlite.Memory, WebApp(web_test_config(fx.root)) } {
+            assert init_web_schema()
             let tree_res: http.TestRes = http.call_req(http.TestReq.get("/alpha.git"))
             assert tree_res.status == 200u16
             let tree_html: str = tree_res.body_text()?
@@ -162,7 +164,8 @@ test "web commits commit diff branches and tags render" {
         let tmp = std.r#test.TempDir.with_prefix("blit_web_hist")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let fx: WebFixture = web_fixture(std.r#test.TempDir.path(tmp))?
-        provide { WebApp(web_test_config(fx.root)) } {
+        provide { sql.sqlite.Memory, WebApp(web_test_config(fx.root)) } {
+            assert init_web_schema()
             let commits: http.TestRes = http.call_req(http.TestReq.get("/alpha.git/commits/main"))
             assert commits.status == 200u16
             let commits_html: str = commits.body_text()?
@@ -194,7 +197,8 @@ test "web 404 traversal API static assets and smart HTTP share one origin" {
         let tmp = std.r#test.TempDir.with_prefix("blit_web_routes")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let fx: WebFixture = web_fixture(std.r#test.TempDir.path(tmp))?
-        provide { WebApp(web_test_config(fx.root)) } {
+        provide { sql.sqlite.Memory, WebApp(web_test_config(fx.root)) } {
+            assert init_web_schema()
             assert http.call_req(http.TestReq.get("/no-such-repo")).status == 404u16
             assert http.call_req(http.TestReq.get("/plain-dir/src/main")).status == 404u16
             assert http.call_req(http.TestReq.get("/alpha.git/src/main/%2e%2e/%2e%2e/config")).status == 404u16
@@ -223,12 +227,12 @@ test "web 404 traversal API static assets and smart HTTP share one origin" {
             let ict: str = (info_refs.header("Content-Type") ?? "").to_owned()
             assert ict.contains("git-upload-pack")
 
-            let ro_cfg: WebConfig = web_layer_config(.Some(fx.root.clone()), true, true)
+            let ro_cfg: WebConfig = web_layer_config(.Some(fx.root.clone()), true, false, true)
             assert !ro_cfg.git.enable_receive_pack
             assert ro_cfg.git.enable_upload_pack
             provide { WebApp(ro_cfg) } {
                 let denied: http.TestRes = http.call_req(http.TestReq.get("/alpha.git/info/refs?service=git-receive-pack"))
-                assert denied.status == 403u16
+                assert denied.status == 401u16
             }
         }
     }
@@ -284,19 +288,27 @@ test "combined WebApp serves live web pages and real git clone on one port" {
             let stopping: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
             let srv_cfg: WebConfig = web_test_config(fx.root)
             let srv_task = fork {
-                provide { WebApp(srv_cfg) } {
-                    let _ = try {
-                        http.serve_on(listener, http.ServeOptions { tick_ms: .Some(2), drain_ms: 50 }, |_ms: u64| -> http.TickAction {
-                            if std.sync.Atomic.load(stopping, std.sync.Ordering.Acquire) {
-                                http.TickAction.Stop
-                            } else {
-                                http.TickAction.Continue
+                let _srv_ran: bool = try {
+                    provide { sql.sqlite.Memory, WebApp(srv_cfg) } {
+                        if !init_web_schema() {
+                            false
+                        } else {
+                            try {
+                                http.serve_on(listener, http.ServeOptions { tick_ms: .Some(2), drain_ms: 50 }, |_ms: u64| -> http.TickAction {
+                                    if std.sync.Atomic.load(stopping, std.sync.Ordering.Acquire) {
+                                        http.TickAction.Stop
+                                    } else {
+                                        http.TickAction.Continue
+                                    }
+                                })?
+                                true
+                            } catch {
+                                _ => false
                             }
-                        })?
-                        true
-                    } catch {
-                        _ => false
+                        }
                     }
+                } catch {
+                    _ => false,
                 }
             }
             let base_url: str = "http://127.0.0.1:${port}/"

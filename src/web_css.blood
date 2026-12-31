@@ -357,4 +357,22 @@ table.diff-table tr.dmeta td { background: var(--surface-muted); color: var(--mu
   font-size: 12px;
 }
 .alert { padding: 14px 18px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--muted); }
+.user-nav { display: flex; align-items: center; gap: 14px; margin-left: 18px; }
+.auth-nav { display: flex; align-items: center; gap: 10px; }
+.top-action { color: var(--text); font-weight: 500; font-size: 13px; }
+.top-action:hover { color: var(--accent); text-decoration: none; }
+.nav-user { font-weight: 600; font-size: 13px; color: var(--text); }
+.small-btn { padding: 4px 11px; font-size: 12px; }
+.logout-form, .inline-form { display: inline; margin: 0; }
+.link-btn { background: none; border: 0; padding: 0; color: #0969da; font-size: 13px; cursor: pointer; font-family: var(--sans); }
+.link-btn:hover { text-decoration: underline; }
+.auth-wrap { max-width: 520px; margin: 24px auto; }
+.auth-wrap .card { margin-bottom: 0; }
+.form-label { display: block; font-weight: 600; font-size: 13px; margin-bottom: 14px; }
+.form-input { display: block; width: 100%; margin-top: 5px; padding: 8px 11px; border: 1px solid var(--border); border-radius: 6px; font-size: 14px; font-weight: 400; color: var(--text); background: var(--surface); }
+.form-input:focus { outline: 2px solid var(--accent); border-color: var(--accent); }
+.form-actions { margin-top: 18px; display: flex; gap: 10px; align-items: center; }
+.checkbox-label { display: flex; align-items: center; gap: 8px; font-weight: 500; font-size: 13px; margin-top: 8px; }
+.alert-error { padding: 11px 14px; border: 1px solid #ffcecb; background: #ffebe9; color: #a40e26; border-radius: 6px; margin-bottom: 14px; font-size: 13px; }
+.alert-info { padding: 11px 14px; border: 1px solid #b6e3ff; background: #ddf4ff; color: #0550ae; border-radius: 6px; margin-bottom: 14px; font-size: 13px; }
 """

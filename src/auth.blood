@@ -1,0 +1,487 @@
+/// Account, session, repository-ownership, and password-auth storage over SQLite (`sql.sqlite`).
+///
+/// Passwords use Argon2id (19 MiB, 2 passes, 1 lane, 16-byte random salt) with constant-time tag
+/// comparison; session tokens are random 256-bit values stored in SQLite only as SHA-256 hashes.
+/// First registered user becomes site administrator (Gitea convention).
+///
+/// Uses `std.crypto` (Argon2id and SHA-256), which is marked early pre-alpha and unaudited by Blood's
+/// stdlib. Session cookies default to non-`Secure` for local plain-HTTP serving (`secure_cookies`).
+namespace blit
+
+pub const SESSION_COOKIE: str = "blit_session"
+priv const SESSION_TTL_SECS: i64 = 604_800i64
+priv const ARGON_PARAMS_TAG: str = "m=19456,t=2,p=1"
+priv const ARGON_MEM_KIB: u32 = 19_456u32
+priv const ARGON_ITERS: u32 = 2u32
+priv const ARGON_PAR: u32 = 1u32
+
+priv const AUTH_SCHEMA_SQL: str = """
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    email TEXT NOT NULL DEFAULT '',
+    pass_hash TEXT NOT NULL,
+    is_admin INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+CREATE TABLE IF NOT EXISTS repos (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id INTEGER NOT NULL REFERENCES users(id),
+    slug TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    private INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_repos_owner ON repos(owner_id);
+"""
+
+@derive(Eq, Show, sql.Row)
+pub struct AuthUser {
+    pub id: i64,
+    pub name: str,
+    pub email: str,
+    pub is_admin: bool,
+}
+
+@derive(Eq, Show, sql.Row)
+priv struct UserSecretRow {
+    pub id: i64,
+    pub name: str,
+    pub email: str,
+    pub pass_hash: str,
+    pub is_admin: bool,
+}
+
+@derive(Eq, Show, sql.Row)
+pub struct RepoAuthRow {
+    pub id: i64,
+    pub owner_id: i64,
+    pub slug: str,
+    pub name: str,
+    pub description: str,
+    pub private: bool,
+    pub created_at: i64,
+}
+
+/// Creates auth tables and indexes if absent. Safe to run once per database open.
+pub fn init_auth_schema() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(AUTH_SCHEMA_SQL)?
+}
+
+/// Returns true when the schema initialized successfully.
+pub fn init_web_schema() -> bool needs { sql.Db } {
+    try {
+        init_auth_schema()?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Password hashing (Argon2id)
+// ---------------------------------------------------------------------------------------------
+
+/// Hashes a password with a fresh random salt; `.None` on RNG or KDF failure.
+pub fn hash_password(password: str) -> Option<str> needs { std.sys.Random } {
+    if password.len() < 8u64 || password.len() > 1_024u64 {
+        return .None
+    }
+    let salt: Vec<u8> = try {
+        std.sys.Random.bytes(16u64)?
+    } catch {
+        _ => return .None
+    }
+    let pw: Vec<u8> = std.bytes.of_str(password)
+    let tag: Vec<u8> = try {
+        std.crypto.argon2id(pw.view_of(), salt.view_of(), ARGON_MEM_KIB, ARGON_ITERS, ARGON_PAR, 32u64)?
+    } catch {
+        _ => return .None
+    }
+    let salt_hex: str = std.enc.hex_str(salt.view_of())
+    let tag_hex: str = std.enc.hex_str(tag.view_of())
+    let sep: str = "$"
+    .Some("argon2id${sep}${ARGON_PARAMS_TAG}${sep}${salt_hex}${sep}${tag_hex}")
+}
+
+/// Verifies a password against a stored Argon2id string in constant time; never traps or fails.
+pub fn verify_password(password: str, encoded: str) -> bool {
+    if password.len() > 1_024u64 {
+        return false
+    }
+    let parts: Vec<str> = []
+    for p in encoded.split("$") {
+        parts.push(p.clone())
+    }
+    if parts.len() != 4u64 || parts[0] != "argon2id" || parts[1] != ARGON_PARAMS_TAG {
+        return false
+    }
+    let salt: Vec<u8> = try {
+        std.enc.hex_decode_vec(parts[2])?
+    } catch {
+        _ => return false,
+    }
+    let expected: Vec<u8> = try {
+        std.enc.hex_decode_vec(parts[3])?
+    } catch {
+        _ => return false,
+    }
+    if salt.len() != 16u64 || expected.len() != 32u64 {
+        return false
+    }
+    let pw: Vec<u8> = std.bytes.of_str(password)
+    let got: Vec<u8> = try {
+        std.crypto.argon2id(pw.view_of(), salt.view_of(), ARGON_MEM_KIB, ARGON_ITERS, ARGON_PAR, 32u64)?
+    } catch {
+        _ => return false,
+    }
+    std.crypto.ct_eq(got.view_of(), expected.view_of())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Users and authentication
+// ---------------------------------------------------------------------------------------------
+
+priv fn now_unix() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000i64
+}
+
+pub fn db_user_count() -> i64 needs { sql.Db } {
+    let v: Option<i64> = try {
+        sql.scalar_opt<i64>("SELECT COUNT(*) FROM users", [])?
+    } catch {
+        _ => .None
+    }
+    v ?? 0i64
+}
+
+priv fn db_find_user_creds(name: str) -> Option<UserSecretRow> needs { sql.Db } {
+    try {
+        sql.query_opt<UserSecretRow>(
+            "SELECT id, name, email, pass_hash, is_admin FROM users WHERE name = ? COLLATE NOCASE",
+            [sql.text(name)],
+        )?
+    } catch {
+        _ => .None
+    }
+}
+
+pub fn db_user_by_name(name: str) -> Option<AuthUser> needs { sql.Db } {
+    try {
+        sql.query_opt<AuthUser>(
+            "SELECT id, name, email, is_admin FROM users WHERE name = ? COLLATE NOCASE",
+            [sql.text(name)],
+        )?
+    } catch {
+        _ => .None
+    }
+}
+
+pub fn db_user_by_id(id: i64) -> Option<AuthUser> needs { sql.Db } {
+    try {
+        sql.query_opt<AuthUser>(
+            "SELECT id, name, email, is_admin FROM users WHERE id = ?",
+            [sql.int(id)],
+        )?
+    } catch {
+        _ => .None
+    }
+}
+
+pub fn db_list_users() -> Vec<AuthUser> needs { sql.Db } {
+    try {
+        sql.query_as<AuthUser>("SELECT id, name, email, is_admin FROM users ORDER BY id ASC", [])?
+    } catch {
+        _ => [],
+    }
+}
+
+/// Creates a user; the very first user in the table becomes site admin atomically.
+/// Returns `.None` when the username already exists, input is invalid, or SQL/KDF fails.
+pub fn db_create_user(name: str, email: str, password: str) -> Option<AuthUser> needs { sql.Db, std.sys.Random, std.sys.Clock } {
+    if !valid_username(name) || password.len() < 8u64 || password.len() > 1_024u64 {
+        return .None
+    }
+    if db_user_by_name(name) is .Some(_) {
+        return .None
+    }
+    let ph: str = match hash_password(password) {
+        .Some(h) => h,
+        .None => return .None,
+    }
+    let clean_email: str = email.trim().clone()
+    if clean_email.len() > 254u64 || std.text.contains(clean_email, "\n") || std.text.contains(clean_email, "\r") {
+        return .None
+    }
+    let inserted: i64 = try {
+        sql.exec(
+            "INSERT INTO users (name, email, pass_hash, is_admin, created_at) SELECT ?, ?, ?, CASE WHEN COUNT(*) = 0 THEN 1 ELSE 0 END, ? FROM users",
+            [sql.text(name), sql.text(clean_email), sql.text(ph), sql.int(now_unix())],
+        )?
+    } catch {
+        _ => return .None,
+    }
+    if inserted != 1i64 {
+        return .None
+    }
+    db_user_by_name(name)
+}
+
+/// Verifies `(name, password)` and returns the public user on success. Performs a dummy Argon2id
+/// hash for unknown usernames to blunt timing-based account enumeration.
+pub fn verify_user_password(name: str, password: str) -> Option<AuthUser> needs { sql.Db } {
+    let cred_opt: Option<UserSecretRow> = db_find_user_creds(name)
+    if cred_opt is .None {
+        let dummy_pw: Vec<u8> = std.bytes.of_str(password)
+        let dummy_salt: Vec<u8> = std.bytes.of_str("0123456789abcdef")
+        let _dummy_tag: Vec<u8> = try {
+            std.crypto.argon2id(dummy_pw.view_of(), dummy_salt.view_of(), ARGON_MEM_KIB, ARGON_ITERS, ARGON_PAR, 32u64)?
+        } catch {
+            _ => [],
+        }
+        return .None
+    }
+    let .Some(c) = cred_opt else { return .None }
+    if !verify_password(password, c.pass_hash) {
+        return .None
+    }
+    .Some(AuthUser { id: c.id, name: c.name, email: c.email, is_admin: c.is_admin })
+}
+
+priv fn hash_token(token: str) -> str {
+    let raw: Vec<u8> = std.bytes.of_str(token)
+    let digest: [u8; 32] = std.crypto.sha256(raw.view_of())
+    std.enc.hex_str(digest)
+}
+
+/// Creates a 7-day session row and returns the raw bearer token for the cookie.
+pub fn create_session(user_id: i64) -> Option<str> needs { sql.Db, std.sys.Random, std.sys.Clock } {
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        _ => return .None
+    }
+    let token: str = std.enc.hex_str(raw.view_of())
+    let th: str = hash_token(token)
+    let now: i64 = now_unix()
+    let n: i64 = try {
+        sql.exec(
+            "INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
+            [sql.text(th), sql.int(user_id), sql.int(now + SESSION_TTL_SECS), sql.int(now)],
+        )?
+    } catch {
+        _ => return .None,
+    }
+    if n == 1i64 { .Some(token) } else { .None }
+}
+
+/// Looks up an unexpired session token and returns its user.
+pub fn user_for_token(token: str) -> Option<AuthUser> needs { sql.Db, std.sys.Clock } {
+    if token.len() < 16u64 || token.len() > 128u64 {
+        return .None
+    }
+    let th: str = hash_token(token)
+    try {
+        sql.query_opt<AuthUser>(
+            "SELECT u.id, u.name, u.email, u.is_admin FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ?",
+            [sql.text(th), sql.int(now_unix())],
+        )?
+    } catch {
+        _ => .None
+    }
+}
+
+pub fn delete_session(token: str) -> () needs { sql.Db } {
+    let th: str = hash_token(token)
+    let _ = try {
+        sql.exec("DELETE FROM sessions WHERE token_hash = ?", [sql.text(th)])?
+    } catch {
+        _ => 0i64,
+    }
+}
+
+/// Sets `is_admin` on `user_id`, refusing to remove the last administrator. Returns rows changed.
+pub fn db_set_admin(user_id: i64, make_admin: bool) -> bool needs { sql.Db } {
+    let n: i64 = try {
+        sql.exec(
+            "UPDATE users SET is_admin = ? WHERE id = ? AND (? = 1 OR (SELECT COUNT(*) FROM users WHERE is_admin = 1) > 1)",
+            [sql.bool(make_admin), sql.int(user_id), sql.bool(make_admin)],
+        )?
+    } catch {
+        _ => 0i64,
+    }
+    n > 0i64
+}
+
+// ---------------------------------------------------------------------------------------------
+// Repository registry and ACL
+// ---------------------------------------------------------------------------------------------
+
+pub fn db_repo_by_slug(slug: str) -> Option<RepoAuthRow> needs { sql.Db } {
+    try {
+        sql.query_opt<RepoAuthRow>(
+            "SELECT id, owner_id, slug, name, description, private, created_at FROM repos WHERE slug = ?",
+            [sql.text(slug)],
+        )?
+    } catch {
+        _ => .None
+    }
+}
+
+pub fn db_all_repo_rows() -> Vec<RepoAuthRow> needs { sql.Db } {
+    try {
+        sql.query_as<RepoAuthRow>("SELECT id, owner_id, slug, name, description, private, created_at FROM repos ORDER BY slug ASC", [])?
+    } catch {
+        _ => [],
+    }
+}
+
+pub fn db_insert_repo(owner_id: i64, slug: str, name: str, description: str, is_private: bool) -> bool needs { sql.Db, std.sys.Clock } {
+    if db_repo_by_slug(slug) is .Some(_) {
+        return false
+    }
+    let n: i64 = try {
+        sql.exec(
+            "INSERT INTO repos (owner_id, slug, name, description, private, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            [sql.int(owner_id), sql.text(slug), sql.text(name), sql.text(description), sql.bool(is_private), sql.int(now_unix())],
+        )?
+    } catch {
+        _ => return false,
+    }
+    n == 1i64
+}
+
+pub fn can_read_repo(user: Option<AuthUser>, rec: Option<RepoAuthRow>) -> bool {
+    let .Some(r) = rec else { return true }
+    if !r.private {
+        return true
+    }
+    if user is .Some(u) {
+        return u.is_admin || u.id == r.owner_id
+    }
+    false
+}
+
+/// Push rule: site admins can push anywhere; otherwise the user must be the registered owner of
+/// the repo slug. Unauthenticated push and pushes to unowned/unregistered slugs by non-admins fail.
+pub fn can_push_repo(user: Option<AuthUser>, rec: Option<RepoAuthRow>) -> bool {
+    let .Some(u) = user else { return false }
+    if u.is_admin {
+        return true
+    }
+    if rec is .Some(r) {
+        return r.owner_id == u.id
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------------------------
+// Input validation and Basic Auth
+// ---------------------------------------------------------------------------------------------
+
+priv fn is_reserved_username(name: str) -> bool {
+    for r in ["explore", "assets", "api", "admin", "login", "register", "logout", "repo", "new"] {
+        if name == r {
+            return true
+        }
+    }
+    false
+}
+
+pub fn normalize_username(raw: str) -> str {
+    ascii_lower(raw.trim().clone())
+}
+
+pub fn valid_username(name: str) -> bool {
+    if name.len() < 1u64 || name.len() > 39u64 || is_reserved_username(name) {
+        return false
+    }
+    let first: u8 = name.byte(0u64)
+    let last: u8 = name.byte(name.len() - 1u64)
+    let first_ok: bool = (first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')
+    let last_ok: bool = (last >= 'a' && last <= 'z') || (last >= '0' && last <= '9')
+    if !first_ok || !last_ok {
+        return false
+    }
+    for i in 0..name.len() {
+        let b: u8 = name.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a bare repository leaf name (`<name>` before `.git` is appended by the server).
+pub fn valid_repo_leaf(name: str) -> bool {
+    if name.len() < 1u64 || name.len() > 100u64 || std.text.contains(name, "..") {
+        return false
+    }
+    if std.text.ends_with(name, ".git") || std.text.ends_with(name, ".GIT") {
+        return false
+    }
+    let first: u8 = name.byte(0u64)
+    if first == '.' {
+        return false
+    }
+    for i in 0..name.len() {
+        let b: u8 = name.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-') {
+            return false
+        }
+    }
+    true
+}
+
+/// Only same-origin absolute paths (`/...`) survive as redirect targets; otherwise `/`.
+pub fn safe_next_path(raw: str) -> str {
+    if std.text.starts_with(raw, "/") && !std.text.starts_with(raw, "//") && !std.text.contains(raw, "\\")
+        && !std.text.contains(raw, "\r") && !std.text.contains(raw, "\n") {
+        return raw.clone()
+    }
+    "/"
+}
+
+/// Parses `Authorization: Basic <base64>` into `(username, password)`.
+pub fn basic_credentials(header: str) -> Option<(str, str)> {
+    if !std.text.starts_with(header, "Basic ") {
+        return .None
+    }
+    let b64: str = header[6u64..header.len()].trim().clone()
+    if b64.len() == 0u64 {
+        return .None
+    }
+    let decoded: Vec<u8> = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), .Standard)?
+    } catch {
+        _ => return .None,
+    }
+    let text: str = try {
+        std.bytes.to_str(decoded.view_of())?
+    } catch {
+        _ => return .None,
+    }
+    let colon: u64 = std.bytes.find_byte(decoded.view_of(), 0u64, decoded.len(), ':')
+    if colon >= decoded.len() {
+        return .None
+    }
+    .Some((text[0u64..colon].clone(), text[colon + 1u64..text.len()].clone()))
+}
+
+/// Finds a repo record matching a URL/disk slug.
+priv fn find_repo_row(rows: [RepoAuthRow], slug: str) -> Option<RepoAuthRow> {
+    for r in rows {
+        if r.slug == slug {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}

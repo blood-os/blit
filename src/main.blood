@@ -17,8 +17,9 @@
 ///   blit git push [remote] [branch]   Push over smart HTTP(S)
 ///   blit git remote <add|list|remove> [name] [url]
 ///   blit git init [--sha256] [path]   Same as `blit init`
-///   blit serve [--host ADDR] [--port PORT] [--root DIR] [--read-only]
-///                                      Serve the web UI and Git smart HTTP (default :3000)
+///   blit serve [--host ADDR] [--port PORT] [--root DIR] [--read-only] [--disable-registration]
+///                                      Serve the web UI and Git smart HTTP (default :3000);
+///                                      first registered account becomes site admin
 ///   blit root                          Print the repository root
 ///   blit op log                        Show the operation log
 ///   blit undo                          Undo the last operation
@@ -115,6 +116,8 @@ priv enum Cmd {
         root: Option<str>,
         @cli.Command(help: "Disable pushing over smart HTTP")
         read_only: bool,
+        @cli.Command(help: "Disable self-registration after the first admin account is created")
+        disable_registration: bool,
     },
     @cli.Command(help: "Print the repository root")
     Root,
@@ -159,7 +162,7 @@ pub fn run_cli(c: Cli) -> u8 needs {
         Cmd.Abandon { rev } => cmd_abandon(rev ?? ""),
         Cmd.Bookmark { action, name, rev } => cmd_bookmark(action ?? "", name ?? "", rev ?? ""),
         Cmd.Git { sub, args, sha256 } => cmd_git(sub, args, sha256),
-        Cmd.Serve { host, port, root, read_only } => cmd_serve(
+        Cmd.Serve { host, port, root, read_only, .. } => cmd_serve(
             root ?? "", host ?? "127.0.0.1", port ?? 3_000u64, read_only,
         ),
         Cmd.Root => cmd_root(),
@@ -251,12 +254,39 @@ pub fn main() -> u8 {
             if c.help {
                 return show_help()
             }
-            let wcfg: WebConfig = match c.cmd {
-                Cmd.Serve { root, read_only, .. } => web_layer_config(root, read_only, true),
-                _ => web_layer_config(.None, false, false),
-            }
-            provide { WebApp(wcfg) } {
-                run_cli(c)
+            match c.cmd {
+                Cmd.Serve { root, read_only, disable_registration, .. } => {
+                    let wcfg: WebConfig = web_layer_config(root, read_only, disable_registration, true)
+                    let db_path: str = web_db_path(root)
+                    try {
+                        provide { sql.sqlite.Open(db_path, .{}), WebApp(wcfg) } {
+                            if init_web_schema() {
+                                run_cli(c)
+                            } else {
+                                std.sys.Stdio.eprintln("Error: failed to initialize SQLite schema in ${db_path}")
+                                1u8
+                            }
+                        }
+                    } catch {
+                        _ => {
+                            std.sys.Stdio.eprintln("Error: could not open SQLite database at ${db_path}")
+                            1u8
+                        },
+                    }
+                },
+                _ => {
+                    let wcfg: WebConfig = web_layer_config(.None, false, false, false)
+                    try {
+                        provide { sql.sqlite.Memory, WebApp(wcfg) } {
+                            run_cli(c)
+                        }
+                    } catch {
+                        _ => {
+                            std.sys.Stdio.eprintln("Error: could not open in-memory SQLite database")
+                            1u8
+                        },
+                    }
+                },
             }
         }
     }

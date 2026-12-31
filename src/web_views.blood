@@ -16,7 +16,7 @@ priv fn commit_tree_for(store: git.object.Store, oid: git.Oid) -> Option<git.Oid
 priv fn repo_error_page(m: RepoMatch, ref_name: str, host: str, status: u16, title: str, message: str) -> http.Response needs { std.sys.Fs } {
     let header: str = repo_header_html(m.slug, m.repo, "code", ref_name, host)
     let body: str = "<div class=\"alert\">${escape_html(message)}</div>"
-    html_response(status, title, "${header}${body}", "")
+    html_response(status, title, "${header}${body}", "", .None)
 }
 
 priv fn breadcrumbs_html(slug: str, ref_name: str, rel_path: str) -> str {
@@ -175,7 +175,7 @@ priv fn tree_rows_html(mut st: git.object.Store, tree: git.object.Tree, slug: st
     rows
 }
 
-priv fn render_source(m: RepoMatch, ref_name: str, rel_path: str, cfg: WebConfig, host: str) -> http.Response needs { std.sys.Fs } {
+priv fn render_source(m: RepoMatch, ref_name: str, rel_path: str, cfg: WebConfig, host: str, viewer: Option<AuthUser>) -> http.Response needs { std.sys.Fs } {
     let st: git.object.Store = try {
         git.object.Store.open(m.repo)?
     } catch {
@@ -205,7 +205,7 @@ priv fn render_source(m: RepoMatch, ref_name: str, rel_path: str, cfg: WebConfig
         let body_rows: str = if rows.len() == 0u64 { "<tr><td colspan=\"2\"><div class=\"empty\">Empty directory.</div></td></tr>" } else { rows }
         let card: str = "<div class=\"card\"><div class=\"card-header\"><h3>${escape_html(commit.summary)}</h3><a class=\"mono small\" href=\"${repo_base_href(m.slug)}/commit/${commit_oid.to_hex()}\">${short_oid_str(commit_oid)}</a></div><table><thead><tr><th>Name</th><th class=\"num\">Size</th></tr></thead><tbody>${body_rows}</tbody></table></div>"
         let readme: str = readme_html(mut st, tree, m.slug, ref_name, rel_path)
-        return html_response(200u16, display_slug(m.slug), "${header}${toolbar}${card}${readme}", "")
+        return html_response(200u16, display_slug(m.slug), "${header}${toolbar}${card}${readme}", "", viewer)
     }
 
     let entry_opt: Option<git.object.TreeEntry> = try {
@@ -226,7 +226,7 @@ priv fn render_source(m: RepoMatch, ref_name: str, rel_path: str, cfg: WebConfig
         let body_rows: str = if rows.len() == 0u64 { "<tr><td colspan=\"2\"><div class=\"empty\">Empty directory.</div></td></tr>" } else { rows }
         let card: str = "<div class=\"card\"><div class=\"card-header\"><h3>${escape_html(rel_path)}</h3><a class=\"mono small\" href=\"${repo_base_href(m.slug)}/commit/${commit_oid.to_hex()}\">${short_oid_str(commit_oid)}</a></div><table><thead><tr><th>Name</th><th class=\"num\">Size</th></tr></thead><tbody>${body_rows}</tbody></table></div>"
         let readme: str = readme_html(mut st, tree, m.slug, ref_name, rel_path)
-        return html_response(200u16, "${rel_path} · ${display_slug(m.slug)}", "${header}${toolbar}${card}${readme}", "")
+        return html_response(200u16, "${rel_path} · ${display_slug(m.slug)}", "${header}${toolbar}${card}${readme}", "", viewer)
     }
 
     // Blob view.
@@ -240,7 +240,7 @@ priv fn render_source(m: RepoMatch, ref_name: str, rel_path: str, cfg: WebConfig
     }
     if hdr is .Some(h) && h.size > cfg.max_file_bytes {
         let card: str = "<div class=\"card\">${bar}<div class=\"empty\">This file is ${human_size(h.size)}, too large to display inline. Use Raw to download it.</div></div>"
-        return html_response(200u16, entry.name, "${header}${toolbar}${card}", "")
+        return html_response(200u16, entry.name, "${header}${toolbar}${card}", "", viewer)
     }
     let data: Vec<u8> = try {
         st.read_blob(entry.oid)?
@@ -249,7 +249,7 @@ priv fn render_source(m: RepoMatch, ref_name: str, rel_path: str, cfg: WebConfig
     }
     if has_nul(data.view_of()) {
         let card: str = "<div class=\"card\">${bar}<div class=\"empty\">Binary file (${human_size(data.len())}) — not shown as text. <a href=\"${raw_url}\">Download raw</a></div></div>"
-        return html_response(200u16, entry.name, "${header}${toolbar}${card}", "")
+        return html_response(200u16, entry.name, "${header}${toolbar}${card}", "", viewer)
     }
     let text: str = std.text.from_utf8_lossy(data.view_of())
     let rows_out: (str, u64) = code_rows_html(text)
@@ -257,7 +257,7 @@ priv fn render_source(m: RepoMatch, ref_name: str, rel_path: str, cfg: WebConfig
     let line_count: u64 = rows_out.1
     let bar2: str = "<div class=\"blob-bar\"><div class=\"small muted\">${human_size(data.len())} · ${line_count} lines</div><div class=\"small muted mono\">${escape_html(rel_path)}</div></div>"
     let card: str = "<div class=\"card\">${bar}${bar2}<div class=\"code-scroll\"><table class=\"code-table\"><tbody>${line_rows}</tbody></table></div></div>"
-    html_response(200u16, entry.name, "${header}${toolbar}${card}", "")
+    html_response(200u16, entry.name, "${header}${toolbar}${card}", "", viewer)
 }
 
 priv fn code_rows_html(text: str) -> (str, u64) {
@@ -276,7 +276,7 @@ priv fn code_rows_html(text: str) -> (str, u64) {
     (out, line_no - 1u64)
 }
 
-priv fn render_commits(m: RepoMatch, ref_name: str, page_arg: u64, host: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+priv fn render_commits(m: RepoMatch, ref_name: str, page_arg: u64, host: str, viewer: Option<AuthUser>) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
     let st: git.object.Store = try {
         git.object.Store.open(m.repo)?
     } catch {
@@ -338,7 +338,7 @@ priv fn render_commits(m: RepoMatch, ref_name: str, page_arg: u64, host: str) ->
     }
     let card: str = "<div class=\"card\"><div class=\"card-header\"><h3>Commit history on ${escape_html(ref_name)}</h3></div>${rows}${pager}</div>"
     let header: str = repo_header_html(m.slug, m.repo, "commits", ref_name, host)
-    html_response(200u16, "Commits · ${display_slug(m.slug)}", "${header}${card}", "")
+    html_response(200u16, "Commits · ${display_slug(m.slug)}", "${header}${card}", "", viewer)
 }
 
 priv fn parse_hunk_line(line: str) -> Option<(u64, u64)> {
@@ -474,7 +474,7 @@ priv fn one_file_diff_card(mut st: git.object.Store, slug: str, d: git.diff.File
     (card, adds, dels)
 }
 
-priv fn render_commit_detail(m: RepoMatch, rev: str, host: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+priv fn render_commit_detail(m: RepoMatch, rev: str, host: str, viewer: Option<AuthUser>) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
     let st: git.object.Store = try {
         git.object.Store.open(m.repo)?
     } catch {
@@ -534,5 +534,5 @@ priv fn render_commit_detail(m: RepoMatch, rev: str, host: str) -> http.Response
     }
     let stats_bar: str = "<div class=\"toolbar\"><div><strong>${diffs.len()}</strong> changed file(s) · <span class=\"diff-add-num mono\">+${total_adds}</span> <span class=\"diff-del-num mono\">−${total_dels}</span></div><a class=\"btn\" href=\"${src_href(m.slug, commit_hex, "")}\">Browse files at this commit</a></div>"
     let header: str = repo_header_html(m.slug, m.repo, "commits", commit_hex, host)
-    html_response(200u16, "Commit ${short_oid_str(commit_oid)} · ${display_slug(m.slug)}", "${header}${meta_card}${stats_bar}${cards}", "")
+    html_response(200u16, "Commit ${short_oid_str(commit_oid)} · ${display_slug(m.slug)}", "${header}${meta_card}${stats_bar}${cards}", "", viewer)
 }

@@ -4,15 +4,24 @@ Lock {
       name: "ansi"
       url: "https://github.com/blood-os/blood.git"
       version: "0.1.0"
-      commit: "33a96c9d2f328f11fa7e666e6ef3cb88d9dc1297"
+      commit: "5fc850235ddbc3232f5002aa728971e58032c400"
       hash: "blake3:6288eb46ff4aa7d3f93197f80cbd12d68df81f75f21918159efac4388dd7db5c"
       path: "pkg/ansi"
+    }
+    LockedDep {
+      name: "bsqlite"
+      url: "https://github.com/blood-os/blood.git"
+      version: "0.1.0"
+      commit: "5fc850235ddbc3232f5002aa728971e58032c400"
+      hash: "blake3:780aa8f71d0d34bb6853c98c18636f0a4841944970fc87ffa392ebb4914dd80a"
+      path: "pkg/bsqlite"
+      caps: [.Clock, .Fs, .Random, .Stdio]
     }
     LockedDep {
       name: "diff"
       url: "https://github.com/blood-os/blood.git"
       version: "0.1.0"
-      commit: "33a96c9d2f328f11fa7e666e6ef3cb88d9dc1297"
+      commit: "5fc850235ddbc3232f5002aa728971e58032c400"
       hash: "blake3:4f66487df86af5179cfcaafc2109ae790863623b30c375fc7df81d4b6fd65e8a"
       path: "pkg/diff"
       allow_ffi: true
@@ -22,9 +31,9 @@ Lock {
       name: "git"
       url: "https://github.com/blood-os/blood.git"
       version: "0.1.0"
-      ref: "refs/heads/staging"
-      commit: "33a96c9d2f328f11fa7e666e6ef3cb88d9dc1297"
-      hash: "blake3:c3677eb73b5647c61aa1437f12a8bcbfe92451cc42ed4aedccef51f9842f12f7"
+      ref: "refs/heads/dev"
+      commit: "5fc850235ddbc3232f5002aa728971e58032c400"
+      hash: "blake3:0208fdba201743f542a7bd752d2fe2871fe3122480134b84fdd4899e5ccac7c1"
       path: "pkg/git"
       deps: ["diff", "git.config", "walk"]
       caps: [.Env, .Fs]
@@ -34,8 +43,8 @@ Lock {
       name: "git.config"
       url: "https://github.com/blood-os/blood.git"
       version: "0.1.0"
-      ref: "refs/heads/staging"
-      commit: "33a96c9d2f328f11fa7e666e6ef3cb88d9dc1297"
+      ref: "refs/heads/dev"
+      commit: "5fc850235ddbc3232f5002aa728971e58032c400"
       hash: "blake3:1cc6f11f8f9b0c36321f83fad82c086cac9cce258964d426e3961b546bb2367b"
       path: "pkg/git/config"
     }
@@ -43,8 +52,8 @@ Lock {
       name: "git.transport"
       url: "https://github.com/blood-os/blood.git"
       version: "0.1.0"
-      ref: "refs/heads/staging"
-      commit: "33a96c9d2f328f11fa7e666e6ef3cb88d9dc1297"
+      ref: "refs/heads/dev"
+      commit: "5fc850235ddbc3232f5002aa728971e58032c400"
       hash: "blake3:dc200832e2e92be83fec91efa0ada13a8921698aacef7f7c02fb92ba6860dc70"
       path: "pkg/git/transport"
       deps: ["git", "http"]
@@ -54,7 +63,7 @@ Lock {
       name: "html"
       url: "https://github.com/blood-os/blood.git"
       version: "0.1.0"
-      commit: "33a96c9d2f328f11fa7e666e6ef3cb88d9dc1297"
+      commit: "5fc850235ddbc3232f5002aa728971e58032c400"
       hash: "blake3:c923c8d8fe4500e20c7ab678733633a1784e84b34169d542c1b66d4313fafcbf"
       path: "pkg/html"
     }
@@ -62,8 +71,8 @@ Lock {
       name: "http"
       url: "https://github.com/blood-os/blood.git"
       version: "0.1.0"
-      ref: "refs/heads/staging"
-      commit: "33a96c9d2f328f11fa7e666e6ef3cb88d9dc1297"
+      ref: "refs/heads/dev"
+      commit: "5fc850235ddbc3232f5002aa728971e58032c400"
       hash: "blake3:2a283f0775ff424cd5d552012a10c23bda46807cfd98c5427d4c7fbdc06b1670"
       path: "pkg/http"
       deps: ["html", "schedule", "tls", "tls.io"]
@@ -74,7 +83,7 @@ Lock {
       name: "md"
       url: "https://github.com/blood-os/blood.git"
       version: "0.1.0"
-      commit: "33a96c9d2f328f11fa7e666e6ef3cb88d9dc1297"
+      commit: "5fc850235ddbc3232f5002aa728971e58032c400"
       hash: "blake3:3e25cd892424ada33613bd71cece5b4a466ecd4637c1735a46351991868e3e5e"
       path: "pkg/md"
       deps: ["ansi", "html"]
@@ -83,17 +92,36 @@ Lock {
       name: "schedule"
       url: "https://github.com/blood-os/blood.git"
       version: "0.1.0"
-      commit: "33a96c9d2f328f11fa7e666e6ef3cb88d9dc1297"
+      commit: "5fc850235ddbc3232f5002aa728971e58032c400"
       hash: "blake3:299d95ec77337550ab0a27b9d30f95fceda3b2cccd061488e35ac9261058cda5"
       path: "pkg/schedule"
       caps: [.Clock]
     }
     LockedDep {
+      name: "sql"
+      url: "https://github.com/blood-os/blood.git"
+      version: "0.1.0"
+      commit: "5fc850235ddbc3232f5002aa728971e58032c400"
+      hash: "blake3:7efb306ca9de9fd09325c8bac414d3e7377efff0e469fa869c1299bbddab10f0"
+      path: "pkg/sql"
+      caps: [.Clock]
+    }
+    LockedDep {
+      name: "sql.sqlite"
+      url: "https://github.com/blood-os/blood.git"
+      version: "0.1.0"
+      commit: "5fc850235ddbc3232f5002aa728971e58032c400"
+      hash: "blake3:2c1a907eb352e6e64393294d7df6bf769e8bdc8df998b4f541dc50996826a2d1"
+      path: "pkg/sql/sqlite"
+      deps: ["bsqlite", "sql"]
+      caps: [.Clock, .Fs, .Random, .Stdio]
+    }
+    LockedDep {
       name: "tls"
       url: "https://github.com/blood-os/blood.git"
       version: "0.1.0"
-      ref: "refs/heads/staging"
-      commit: "33a96c9d2f328f11fa7e666e6ef3cb88d9dc1297"
+      ref: "refs/heads/dev"
+      commit: "5fc850235ddbc3232f5002aa728971e58032c400"
       hash: "blake3:caefb19ac0de88bd4dbe2ddd895a95e262dd75b95e2a9c4a1b255a6c0e64d5a7"
       path: "pkg/tls"
       caps: [.Fs]
@@ -102,7 +130,7 @@ Lock {
       name: "tls.io"
       url: "https://github.com/blood-os/blood.git"
       version: "0.1.0"
-      commit: "33a96c9d2f328f11fa7e666e6ef3cb88d9dc1297"
+      commit: "5fc850235ddbc3232f5002aa728971e58032c400"
       hash: "blake3:4e404bf6519c07ed4a0746f857b697c0511b27ac3f58b47780401f0741fff9e1"
       path: "pkg/tls/io"
       deps: ["tls"]
@@ -112,8 +140,8 @@ Lock {
       name: "walk"
       url: "https://github.com/blood-os/blood.git"
       version: "0.1.0"
-      ref: "refs/heads/staging"
-      commit: "33a96c9d2f328f11fa7e666e6ef3cb88d9dc1297"
+      ref: "refs/heads/dev"
+      commit: "5fc850235ddbc3232f5002aa728971e58032c400"
       hash: "blake3:abfc7f63475fdf57a7b850471ac34d0687ac03299c8209608a71b63415a3500a"
       path: "pkg/walk"
       deps: ["git.config"]
