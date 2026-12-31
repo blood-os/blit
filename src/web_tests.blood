@@ -1,0 +1,311 @@
+/// Tests for the combined web interface and Git smart HTTP layer (`WebApp`).
+namespace blit
+
+priv fn fixture_git(argv: [str]) -> std.sys.Output needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let full: Vec<str> = ["git", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"]
+    for a in argv {
+        full.push(a.clone())
+    }
+    let cmd: std.sys.Command = std.sys.argv_command(full)
+    let path_env: str = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+    cmd.env = .Some([
+        "PATH=${path_env}", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_AUTHOR_NAME=Web Tester", "GIT_AUTHOR_EMAIL=web@example.com",
+        "GIT_COMMITTER_NAME=Web Tester", "GIT_COMMITTER_EMAIL=web@example.com",
+        "GIT_TERMINAL_PROMPT=0",
+    ])
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+    if out.status is .Code(c) {
+        if c != 0u8 {
+            fail std.sys.io(std.sys.IoKind.Invalid, out.stderr.clone())
+        }
+    }
+    out
+}
+
+priv struct WebFixture {
+    pub root: str
+    pub head_hex: str
+}
+
+/// Builds `repos/alpha.git` and `repos/org/beta.git` bare repos plus a non-repo `repos/plain-dir`.
+priv fn web_fixture(base: str) -> WebFixture needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let repos_root: str = std.path.join(base, "repos")
+    std.sys.Fs.make_dir_all(repos_root.clone())?
+    let work_root: str = std.path.join(base, "work")
+    std.sys.Fs.make_dir_all(work_root.clone())?
+    let plain: str = std.path.join(repos_root.clone(), "plain-dir")
+    std.sys.Fs.make_dir_all(plain.clone())?
+    std.sys.Fs.write_atomic(std.path.join(plain, "notes.txt"), std.bytes.of_str("not a repository\n").view_of())?
+
+    let head_hex: str = fixture_one_repo(repos_root.clone(), std.path.join(work_root.clone(), "alpha-work"), "alpha.git")?
+    let _beta: str = fixture_one_repo(repos_root, std.path.join(work_root, "beta-work"), "org/beta.git")?
+    WebFixture { root: repos_root, head_hex }
+}
+
+priv fn fixture_one_repo(repos_root: str, work_dir: str, slug: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let bare: str = std.path.join(repos_root, slug)
+    match (try std.path.parent(bare.clone())) {
+        .Ok(parent) => std.sys.Fs.make_dir_all(parent)?,
+        .Err { .. } => (),
+    }
+    std.sys.Fs.make_dir_all(bare.clone())?
+    let _ = fixture_git(["init", "-q", "--bare", "-b", "main", bare.clone()])?
+    std.sys.Fs.write_atomic(std.path.join(bare.clone(), "description"), std.bytes.of_str("Demo <unsafe> & repo\n").view_of())?
+
+    std.sys.Fs.make_dir_all(work_dir.clone())?
+    let _ = fixture_git(["init", "-q", "-b", "main", work_dir.clone()])?
+    std.sys.Fs.make_dir_all(std.path.join(work_dir.clone(), "docs"))?
+    let readme: str = "# Demo **Guide**\n\n[Guide](docs/guide.md)\n\n<script>alert('readme-xss')</script>\n"
+    std.sys.Fs.write_atomic(std.path.join(work_dir.clone(), "README.md"), std.bytes.of_str(readme).view_of())?
+    std.sys.Fs.write_atomic(std.path.join(work_dir.clone(), "hello.txt"), std.bytes.of_str("first line\n<tag>&value\n").view_of())?
+    std.sys.Fs.write_atomic(std.path.join(work_dir.clone(), "docs/guide.md"), std.bytes.of_str("# Nested guide\n").view_of())?
+    let _ = fixture_git(["-C", work_dir.clone(), "add", "."])?
+    let _ = fixture_git(["-C", work_dir.clone(), "commit", "-qm", "initial commit"])?
+
+    let _ = fixture_git(["-C", work_dir.clone(), "checkout", "-qb", "feature/web"])?
+    std.sys.Fs.write_atomic(std.path.join(work_dir.clone(), "branch.txt"), std.bytes.of_str("branch feature\n").view_of())?
+    let _ = fixture_git(["-C", work_dir.clone(), "add", "branch.txt"])?
+    let _ = fixture_git(["-C", work_dir.clone(), "commit", "-qm", "feature branch commit"])?
+    let _ = fixture_git(["-C", work_dir.clone(), "checkout", "-q", "main"])?
+    let _ = fixture_git(["-C", work_dir.clone(), "tag", "v1.0.0"])?
+
+    std.sys.Fs.write_atomic(std.path.join(work_dir.clone(), "hello.txt"), std.bytes.of_str("first line\n<tag>&changed\n").view_of())?
+    let _ = fixture_git(["-C", work_dir.clone(), "add", "hello.txt"])?
+    let _ = fixture_git(["-C", work_dir.clone(), "commit", "-qm", "update hello content"])?
+    let out: std.sys.Output = fixture_git(["-C", work_dir.clone(), "rev-parse", "HEAD"])?
+    let head_hex: str = out.stdout.trim().clone()
+
+    let _ = fixture_git(["-C", work_dir.clone(), "push", "-q", bare.clone(), "main:main", "feature/web:feature/web", "refs/tags/v1.0.0"])?
+    let _ = fixture_git(["-C", bare.clone(), "config", "uploadpack.allowFilter", "true"])?
+    let _ = fixture_git(["-C", bare.clone(), "config", "http.receivepack", "true"])?
+    head_hex
+}
+
+priv fn web_test_config(root: str) -> WebConfig {
+    WebConfig.new(root)
+}
+
+test "web dashboard lists repos, searches, and escapes untrusted HTML" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blit_web_dash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fx: WebFixture = web_fixture(std.r#test.TempDir.path(tmp))?
+        provide { WebApp(web_test_config(fx.root)) } {
+            let home: http.TestRes = http.call_req(http.TestReq.get("/"))
+            assert home.status == 200u16
+            let html: str = home.body_text()?
+            assert html.contains("alpha.git")
+            assert html.contains("org/beta.git")
+            assert !html.contains("plain-dir")
+            assert html.contains("Demo &lt;unsafe&gt; &amp; repo")
+            assert !html.contains("Demo <unsafe>")
+
+            let search: http.TestRes = http.call_req(http.TestReq.get("/explore?q=beta"))
+            assert search.status == 200u16
+            let search_html: str = search.body_text()?
+            assert search_html.contains("org/beta.git")
+            assert !search_html.contains("href=\"/alpha.git\"")
+
+            let xss: http.TestRes = http.call_req(http.TestReq.get("/explore?q=%3Cscript%3Ealert(1)%3C/script%3E"))
+            assert xss.status == 200u16
+            assert !xss.body_text()?.contains("<script>alert(1)")
+        }
+    }
+}
+
+test "web source tree blob markdown readme raw and slash branch work" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blit_web_src")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fx: WebFixture = web_fixture(std.r#test.TempDir.path(tmp))?
+        provide { WebApp(web_test_config(fx.root)) } {
+            let tree_res: http.TestRes = http.call_req(http.TestReq.get("/alpha.git"))
+            assert tree_res.status == 200u16
+            let tree_html: str = tree_res.body_text()?
+            assert tree_html.contains("<strong>Guide</strong>")
+            assert tree_html.contains("href=\"/alpha.git/src/main/docs/guide.md\"")
+            assert tree_html.contains("hello.txt")
+            assert !tree_html.contains("<script>alert('readme-xss')</script>")
+            assert tree_html.contains("&lt;script&gt;")
+
+            let blob: http.TestRes = http.call_req(http.TestReq.get("/alpha.git/src/main/hello.txt"))
+            assert blob.status == 200u16
+            let blob_html: str = blob.body_text()?
+            assert blob_html.contains("&lt;tag&gt;&amp;changed")
+            assert blob_html.contains("Permalink")
+
+            let dir_res: http.TestRes = http.call_req(http.TestReq.get("/alpha.git/src/main/docs"))
+            assert dir_res.status == 200u16
+            assert dir_res.body_text()?.contains("guide.md")
+
+            let branch_res: http.TestRes = http.call_req(http.TestReq.get("/alpha.git/src/feature/web"))
+            let branch_nested_blob: http.TestRes = http.call_req(http.TestReq.get("/alpha.git/src/feature/web/branch.txt"))
+            assert branch_nested_blob.status == 200u16
+            assert branch_nested_blob.body_text()?.contains("branch feature")
+            assert branch_res.status == 200u16
+            assert branch_res.body_text()?.contains("branch.txt")
+
+            let raw: http.TestRes = http.call_req(http.TestReq.get("/alpha.git/raw/main/hello.txt"))
+            assert raw.status == 200u16
+            assert raw.body_text()? == "first line\n<tag>&changed\n"
+            let ct: str = (raw.header("Content-Type") ?? "").to_owned()
+            assert ct.contains("text/plain")
+        }
+    }
+}
+
+test "web commits commit diff branches and tags render" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blit_web_hist")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fx: WebFixture = web_fixture(std.r#test.TempDir.path(tmp))?
+        provide { WebApp(web_test_config(fx.root)) } {
+            let commits: http.TestRes = http.call_req(http.TestReq.get("/alpha.git/commits/main"))
+            assert commits.status == 200u16
+            let commits_html: str = commits.body_text()?
+            assert commits_html.contains("update hello content")
+            assert commits_html.contains("initial commit")
+
+            let commit_page: http.TestRes = http.call_req(http.TestReq.get("/alpha.git/commit/${fx.head_hex}"))
+            assert commit_page.status == 200u16
+            let commit_html: str = commit_page.body_text()?
+            assert commit_html.contains("diff-add-num")
+            assert commit_html.contains("+&lt;tag&gt;&amp;changed")
+            assert commit_html.contains("-&lt;tag&gt;&amp;value")
+
+            let branches: http.TestRes = http.call_req(http.TestReq.get("/alpha.git/branches"))
+            assert branches.status == 200u16
+            let b_html: str = branches.body_text()?
+            assert b_html.contains("feature/web")
+            assert b_html.contains("main")
+
+            let tags: http.TestRes = http.call_req(http.TestReq.get("/alpha.git/tags"))
+            assert tags.status == 200u16
+            assert tags.body_text()?.contains("v1.0.0")
+        }
+    }
+}
+
+test "web 404 traversal API static assets and smart HTTP share one origin" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blit_web_routes")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fx: WebFixture = web_fixture(std.r#test.TempDir.path(tmp))?
+        provide { WebApp(web_test_config(fx.root)) } {
+            assert http.call_req(http.TestReq.get("/no-such-repo")).status == 404u16
+            assert http.call_req(http.TestReq.get("/plain-dir/src/main")).status == 404u16
+            assert http.call_req(http.TestReq.get("/alpha.git/src/main/%2e%2e/%2e%2e/config")).status == 404u16
+            assert http.call_req(http.TestReq.get("/alpha.git/nonexistent-view")).status == 404u16
+
+            let css: http.TestRes = http.call_req(http.TestReq.get("/assets/style.css"))
+            assert css.status == 200u16
+            let css_ct: str = (css.header("Content-Type") ?? "").to_owned()
+            assert css_ct.contains("text/css")
+            assert css.body_text()?.contains(".repo-card")
+
+            let health: http.TestRes = http.call_req(http.TestReq.get("/api/health"))
+            assert health.status == 200u16
+            let h: RepoWebHealth = std.json.decode<RepoWebHealth>(health.body_text()?)?
+            assert h.ok
+
+            let api: http.TestRes = http.call_req(http.TestReq.get("/api/v1/repos"))
+            assert api.status == 200u16
+            let list: RepoWebSearch = std.json.decode<RepoWebSearch>(api.body_text()?)?
+            assert list.ok
+            assert list.data.len() == 2u64
+
+            let info_refs: http.TestRes = http.call_req(http.TestReq.get("/alpha.git/info/refs?service=git-upload-pack"))
+            assert info_refs.status == 200u16
+            assert info_refs.body_text()?.contains("refs/heads/main")
+            let ict: str = (info_refs.header("Content-Type") ?? "").to_owned()
+            assert ict.contains("git-upload-pack")
+
+            let ro_cfg: WebConfig = web_layer_config(.Some(fx.root.clone()), true, true)
+            assert !ro_cfg.git.enable_receive_pack
+            assert ro_cfg.git.enable_upload_pack
+            provide { WebApp(ro_cfg) } {
+                let denied: http.TestRes = http.call_req(http.TestReq.get("/alpha.git/info/refs?service=git-receive-pack"))
+                assert denied.status == 403u16
+            }
+        }
+    }
+}
+
+priv fn live_web_fetch_check(url: str, repo_dir: str) -> bool needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let html_resp: http.ClientResponse = try {
+        http.Client.execute(http.ClientRequest.get(url))?.filter_status_ok()?
+    } catch {
+        _ => return false
+    }
+    let html_text: str = try {
+        html_resp.text()?
+    } catch {
+        _ => return false
+    }
+    if !html_text.contains("alpha.git") {
+        return false
+    }
+    let clone_target: str = "${repo_dir}-clone"
+    let clone_out: std.sys.Output = try {
+        fixture_git(["clone", "-q", "${url}alpha.git", clone_target.clone()])?
+    } catch {
+        _ => return false
+    }
+    let _ = clone_out
+    try {
+        let content: str = std.sys.Fs.read_text(std.path.join(clone_target, "hello.txt"))?
+        content == "first line\n<tag>&changed\n"
+    } catch {
+        _ => false
+    }
+}
+
+test "combined WebApp serves live web pages and real git clone on one port" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("blit_web_live")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fx: WebFixture = web_fixture(std.r#test.TempDir.path(tmp))?
+        let ok: bool = scope {
+            let listener: std.os.Fd = http.listen(0u16)?
+            let port: u16 = try {
+                std.sys.Net.local_port(listener)?
+            } catch {
+                e => {
+                    std.sys.Net.close_quiet(move listener)
+                    fail e
+                }
+            }
+            let stopping: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+            let srv_cfg: WebConfig = web_test_config(fx.root)
+            let srv_task = fork {
+                provide { WebApp(srv_cfg) } {
+                    let _ = try {
+                        http.serve_on(listener, http.ServeOptions { tick_ms: .Some(2), drain_ms: 50 }, |_ms: u64| -> http.TickAction {
+                            if std.sync.Atomic.load(stopping, std.sync.Ordering.Acquire) {
+                                http.TickAction.Stop
+                            } else {
+                                http.TickAction.Continue
+                            }
+                        })?
+                        true
+                    } catch {
+                        _ => false
+                    }
+                }
+            }
+            let base_url: str = "http://127.0.0.1:${port}/"
+            let checked: bool = live_web_fetch_check(base_url.clone(), std.path.join(fx.root.clone(), ".."))
+            std.sync.Atomic.store(stopping, true, std.sync.Ordering.Release)
+            srv_task.join_ok()
+            std.sys.Net.close_quiet(move listener)
+            checked
+        }
+        assert ok
+    }
+}

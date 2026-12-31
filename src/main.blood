@@ -17,6 +17,8 @@
 ///   blit git push [remote] [branch]   Push over smart HTTP(S)
 ///   blit git remote <add|list|remove> [name] [url]
 ///   blit git init [--sha256] [path]   Same as `blit init`
+///   blit serve [--host ADDR] [--port PORT] [--root DIR] [--read-only]
+///                                      Serve the web UI and Git smart HTTP (default :3000)
 ///   blit root                          Print the repository root
 ///   blit op log                        Show the operation log
 ///   blit undo                          Undo the last operation
@@ -103,6 +105,17 @@ priv enum Cmd {
         @cli.Command(help: "Use SHA-256 for init")
         sha256: bool,
     },
+    @cli.Command(help: "Serve the Gitea-like web interface and Git smart HTTP on one port")
+    Serve {
+        @cli.Command(last_wins: true, value_name: "ADDR", help: "IPv4 bind address (default: 127.0.0.1, use 0.0.0.0 for all interfaces)")
+        host: Option<str>,
+        @cli.Command(short: "p", last_wins: true, value_name: "PORT", help: "TCP port to listen on (default: 3000)")
+        port: Option<u64>,
+        @cli.Command(short: "r", last_wins: true, value_name: "DIR", help: "Directory containing repositories (default: current directory)")
+        root: Option<str>,
+        @cli.Command(help: "Disable pushing over smart HTTP")
+        read_only: bool,
+    },
     @cli.Command(help: "Print the repository root")
     Root,
     @cli.Command(help: "Operation log commands")
@@ -130,8 +143,8 @@ priv fn join_words(words: Vec<str>) -> str {
 
 /// Dispatches a parsed command line.
 pub fn run_cli(c: Cli) -> u8 needs {
-    http.Client, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock,
-    std.sys.Random, std.sys.Process,
+    http.App, http.Client, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock,
+    std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Signals,
 } {
     match c.cmd {
         Cmd.Init { sha256, path } => cmd_init(sha256, path ?? ""),
@@ -146,6 +159,9 @@ pub fn run_cli(c: Cli) -> u8 needs {
         Cmd.Abandon { rev } => cmd_abandon(rev ?? ""),
         Cmd.Bookmark { action, name, rev } => cmd_bookmark(action ?? "", name ?? "", rev ?? ""),
         Cmd.Git { sub, args, sha256 } => cmd_git(sub, args, sha256),
+        Cmd.Serve { host, port, root, read_only } => cmd_serve(
+            root ?? "", host ?? "127.0.0.1", port ?? 3_000u64, read_only,
+        ),
         Cmd.Root => cmd_root(),
         Cmd.Op { sub } => if sub is .Some("log") { cmd_op_log() } else {
             std.sys.Stdio.eprintln("Error: usage: blit op log")
@@ -235,7 +251,13 @@ pub fn main() -> u8 {
             if c.help {
                 return show_help()
             }
-            run_cli(c)
+            let wcfg: WebConfig = match c.cmd {
+                Cmd.Serve { root, read_only, .. } => web_layer_config(root, read_only, true),
+                _ => web_layer_config(.None, false, false),
+            }
+            provide { WebApp(wcfg) } {
+                run_cli(c)
+            }
         }
     }
 }

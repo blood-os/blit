@@ -1,0 +1,538 @@
+/// Code browser (tree, blob, rendered README), commit list, and commit diff HTML views for `WebApp`.
+namespace blit
+
+priv fn folder_svg() -> str {
+    "<svg width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" fill=\"#54aeff\" aria-hidden=\"true\"><path d=\"M1.75 2.5A1.75 1.75 0 0 0 0 4.25v8.5C0 13.216.784 14 1.75 14h12.5A1.75 1.75 0 0 0 16 12.75V6.25C16 5.284 15.216 4.5 14.25 4.5H7.882L6.07 2.878A1.75 1.75 0 0 0 5.2 2.5Z\"/></svg>"
+}
+
+priv fn file_svg() -> str {
+    "<svg width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" fill=\"#656d76\" aria-hidden=\"true\"><path d=\"M2 1.75C2 .784 2.784 0 3.75 0h6.586c.464 0 .909.184 1.237.513l2.914 2.914c.329.328.513.773.513 1.237v9.586A1.75 1.75 0 0 1 13.25 16h-9.5A1.75 1.75 0 0 1 2 14.25Zm1.75-.25a.25.25 0 0 0-.25.25v12.5c0 .138.112.25.25.25h9.5a.25.25 0 0 0 .25-.25V6h-2.75A1.75 1.75 0 0 1 9 4.25V1.5Zm6.75.062V4.25c0 .138.112.25.25.25h2.688l-.011-.013-2.914-2.914-.013-.011Z\"/></svg>"
+}
+
+priv fn commit_tree_for(store: git.object.Store, oid: git.Oid) -> Option<git.Oid> needs { std.sys.Fs } {
+    commit_tree(store, oid)
+}
+
+priv fn repo_error_page(m: RepoMatch, ref_name: str, host: str, status: u16, title: str, message: str) -> http.Response needs { std.sys.Fs } {
+    let header: str = repo_header_html(m.slug, m.repo, "code", ref_name, host)
+    let body: str = "<div class=\"alert\">${escape_html(message)}</div>"
+    html_response(status, title, "${header}${body}", "")
+}
+
+priv fn breadcrumbs_html(slug: str, ref_name: str, rel_path: str) -> str {
+    let base: str = repo_base_href(slug)
+    let out: str = "<nav class=\"breadcrumbs\"><a href=\"${base}\">${escape_html(display_slug(slug))}</a>"
+    if rel_path.len() == 0u64 {
+        out.push("</nav>")
+        return out
+    }
+    out.push("<span class=\"muted small\">/ ${escape_html(ref_name)}</span>")
+    let mut_prefix: str = ""
+    for seg in rel_path.split("/") {
+        if seg.len() == 0u64 {
+            continue
+        }
+        if mut_prefix.len() > 0u64 {
+            mut_prefix.push("/")
+        }
+        mut_prefix.push(seg)
+        out.push("<span class=\"sep\">/</span><a href=\"${src_href(slug, ref_name, mut_prefix)}\">${escape_html(seg)}</a>")
+    }
+    out.push("</nav>")
+    out
+}
+
+priv fn find_readme_entry(entries: [git.object.TreeEntry]) -> Option<git.object.TreeEntry> {
+    let candidates: [str; 5] = ["README.md", "README.markdown", "readme.md", "README.txt", "README"]
+    for cand in candidates {
+        for e in entries {
+            if !e.is_dir() && e.name == cand {
+                return .Some(e.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn starts_slice(s: str, pos: u64, prefix: str) -> bool {
+    if pos + prefix.len() > s.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if s.byte(pos + i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Rewrites relative README links and images to Blit blob and raw URLs. Input is the output of
+/// `md.to_html_with` with default safe options (already HTML-escaped, double-quoted attributes).
+priv fn rewrite_readme_urls(rendered: str, raw_dir: str, src_dir: str) -> str {
+    let out: str = ""
+    let last_copy: u64 = 0u64
+    let i: u64 = 0u64
+    while i < rendered.len() {
+        let is_src: bool = starts_slice(rendered, i, "src=\"")
+        let is_href: bool = !is_src && starts_slice(rendered, i, "href=\"")
+        if !is_src && !is_href {
+            i += 1u64
+            continue
+        }
+        let prefix_len: u64 = if is_src { 5u64 } else { 6u64 }
+        let val_start: u64 = i + prefix_len
+        let close: u64 = std.bytes.find_byte(rendered, val_start, rendered.len(), '"')
+        if close >= rendered.len() {
+            break
+        }
+        out.push(rendered[last_copy..i])
+        out.push(if is_src { "src=\"" } else { "href=\"" })
+        let val: str = rendered[val_start..close]
+        let absolute: bool = std.text.starts_with(val, "http://") || std.text.starts_with(val, "https://")
+            || std.text.starts_with(val, "mailto:") || std.text.starts_with(val, "#") || std.text.starts_with(val, "/")
+        if absolute {
+            out.push(val)
+        } else {
+            let rel: str = if std.text.starts_with(val, "./") { val[2u64..val.len()] } else { val }
+            if is_src {
+                out.push(raw_dir)
+            } else {
+                out.push(src_dir)
+            }
+            out.push(rel)
+        }
+        out.push("\"")
+        i = close + 1u64
+        last_copy = i
+    }
+    out.push(rendered[last_copy..rendered.len()])
+    out
+}
+
+priv fn readme_html(mut st: git.object.Store, tree: git.object.Tree, slug: str, ref_name: str, rel_path: str) -> str needs { std.sys.Fs } {
+    let entry_opt: Option<git.object.TreeEntry> = find_readme_entry(tree.entries.view_of())
+    let .Some(entry) = entry_opt else { return "" }
+    let hdr: Option<git.object.Header> = try {
+        .Some(st.read_header(entry.oid)?)
+    } catch {
+        _ => .None
+    }
+    if hdr is .Some(h) && h.size > 1_048_576u64 {
+        return ""
+    }
+    let data: Vec<u8> = try {
+        st.read_blob(entry.oid)?
+    } catch {
+        _ => return ""
+    }
+    if has_nul(data.view_of()) {
+        return ""
+    }
+    let text: str = std.text.from_utf8_lossy(data.view_of())
+    let lower_name: str = ascii_lower(entry.name)
+    if std.text.ends_with(lower_name, ".md") || std.text.ends_with(lower_name, ".markdown") {
+        let dir_suffix: str = if rel_path.len() == 0u64 { "" } else { "${slug_url_path(rel_path)}/" }
+        let raw_dir: str = "${repo_base_href(slug)}/raw/${slug_url_path(ref_name)}/${dir_suffix}"
+        let src_dir: str = "${repo_base_href(slug)}/src/${slug_url_path(ref_name)}/${dir_suffix}"
+        let rendered: str = md.to_html_with(text, md.Options.gfm())
+        let fixed: str = rewrite_readme_urls(rendered, raw_dir, src_dir)
+        return "<div class=\"card\"><div class=\"card-header\"><h3>${escape_html(entry.name)}</h3></div><div class=\"card-body readme-body markdown\">${fixed}</div></div>"
+    }
+    "<div class=\"card\"><div class=\"card-header\"><h3>${escape_html(entry.name)}</h3></div><div class=\"card-body\"><pre class=\"mono pre-wrap\">${escape_html(text)}</pre></div></div>"
+}
+
+priv fn tree_rows_html(mut st: git.object.Store, tree: git.object.Tree, slug: str, ref_name: str, rel_path: str) -> str needs { std.sys.Fs } {
+    let rows: str = ""
+    for pass in 0..2 {
+        for e in tree.entries {
+            if pass == 0 && !e.is_dir() {
+                continue
+            }
+            if pass == 1 && e.is_dir() {
+                continue
+            }
+            let child_rel: str = if rel_path.len() == 0u64 { e.name.clone() } else { "${rel_path}/${e.name}" }
+            let icon: str = if e.is_dir() { folder_svg() } else { file_svg() }
+            let meta: str = if e.is_dir() {
+                "Directory"
+            } else if e.is_gitlink() {
+                "Submodule"
+            } else if e.is_symlink() {
+                "Symlink"
+            } else {
+                let hdr: Option<git.object.Header> = try {
+                    .Some(st.read_header(e.oid)?)
+                } catch {
+                    _ => .None
+                }
+                if hdr is .Some(h) { human_size(h.size) } else { "" }
+            }
+            rows.push("<tr><td><div class=\"file-name\"><span class=\"file-icon\">${icon}</span>")
+            rows.push("<a href=\"${src_href(slug, ref_name, child_rel)}\">${escape_html(e.name)}</a></div></td>")
+            rows.push("<td class=\"num small muted\">${escape_html(meta)}</td></tr>")
+        }
+    }
+    rows
+}
+
+priv fn render_source(m: RepoMatch, ref_name: str, rel_path: str, cfg: WebConfig, host: str) -> http.Response needs { std.sys.Fs } {
+    let st: git.object.Store = try {
+        git.object.Store.open(m.repo)?
+    } catch {
+        _ => return error_page(500u16, "Repository error", "Failed to open the repository object store.")
+    }
+    let resolved: Option<(git.Oid, git.object.Commit)> = resolve_commit_oid(m.repo, mut st, ref_name)
+    let .Some((commit_oid, commit)) = resolved else {
+        return repo_error_page(m, ref_name, host, 404u16, "Revision not found", "No commit found for revision '${ref_name}'.")
+    }
+    let resolved_rel: str = rel_path.clone()
+    if resolved_rel.len() > 0u64 && std.text.contains(resolved_rel, "..") {
+        return repo_error_page(m, ref_name, host, 404u16, "Invalid path", "Invalid repository path.")
+    }
+    let header: str = repo_header_html(m.slug, m.repo, "code", ref_name, host)
+    let branches: Vec<str> = branch_names(m.repo)
+    let picker: str = branch_picker_html(m.slug, ref_name, branches.view_of())
+    let crumbs: str = breadcrumbs_html(m.slug, ref_name, rel_path)
+    let toolbar: str = "<div class=\"toolbar\"><div class=\"toolbar-left\">${picker}${crumbs}</div></div>"
+
+    if rel_path.len() == 0u64 {
+        let tree: git.object.Tree = try {
+            st.read_tree(commit.tree)?
+        } catch {
+            _ => return repo_error_page(m, ref_name, host, 500u16, "Tree error", "Failed to read the root tree.")
+        }
+        let rows: str = tree_rows_html(mut st, tree, m.slug, ref_name, rel_path)
+        let body_rows: str = if rows.len() == 0u64 { "<tr><td colspan=\"2\"><div class=\"empty\">Empty directory.</div></td></tr>" } else { rows }
+        let card: str = "<div class=\"card\"><div class=\"card-header\"><h3>${escape_html(commit.summary)}</h3><a class=\"mono small\" href=\"${repo_base_href(m.slug)}/commit/${commit_oid.to_hex()}\">${short_oid_str(commit_oid)}</a></div><table><thead><tr><th>Name</th><th class=\"num\">Size</th></tr></thead><tbody>${body_rows}</tbody></table></div>"
+        let readme: str = readme_html(mut st, tree, m.slug, ref_name, rel_path)
+        return html_response(200u16, display_slug(m.slug), "${header}${toolbar}${card}${readme}", "")
+    }
+
+    let entry_opt: Option<git.object.TreeEntry> = try {
+        .Some(st.read_tree_path(commit.tree, rel_path)?)
+    } catch {
+        _ => .None
+    }
+    let .Some(entry) = entry_opt else {
+        return repo_error_page(m, ref_name, host, 404u16, "File not found", "Path '${rel_path}' was not found on '${ref_name}'.")
+    }
+    if entry.is_dir() {
+        let tree: git.object.Tree = try {
+            st.read_tree(entry.oid)?
+        } catch {
+            _ => return repo_error_page(m, ref_name, host, 500u16, "Tree error", "Failed to read this directory.")
+        }
+        let rows: str = tree_rows_html(mut st, tree, m.slug, ref_name, rel_path)
+        let body_rows: str = if rows.len() == 0u64 { "<tr><td colspan=\"2\"><div class=\"empty\">Empty directory.</div></td></tr>" } else { rows }
+        let card: str = "<div class=\"card\"><div class=\"card-header\"><h3>${escape_html(rel_path)}</h3><a class=\"mono small\" href=\"${repo_base_href(m.slug)}/commit/${commit_oid.to_hex()}\">${short_oid_str(commit_oid)}</a></div><table><thead><tr><th>Name</th><th class=\"num\">Size</th></tr></thead><tbody>${body_rows}</tbody></table></div>"
+        let readme: str = readme_html(mut st, tree, m.slug, ref_name, rel_path)
+        return html_response(200u16, "${rel_path} · ${display_slug(m.slug)}", "${header}${toolbar}${card}${readme}", "")
+    }
+
+    // Blob view.
+    let raw_url: str = raw_href(m.slug, ref_name, rel_path)
+    let permalink: str = src_href(m.slug, commit_oid.to_hex(), rel_path)
+    let bar: str = "<div class=\"blob-bar\"><div><strong class=\"mono\">${escape_html(entry.name)}</strong></div><div class=\"toolbar-left\"><a class=\"btn\" href=\"${permalink}\">Permalink</a><a class=\"btn\" href=\"${raw_url}\">Raw</a></div></div>"
+    let hdr: Option<git.object.Header> = try {
+        .Some(st.read_header(entry.oid)?)
+    } catch {
+        _ => .None
+    }
+    if hdr is .Some(h) && h.size > cfg.max_file_bytes {
+        let card: str = "<div class=\"card\">${bar}<div class=\"empty\">This file is ${human_size(h.size)}, too large to display inline. Use Raw to download it.</div></div>"
+        return html_response(200u16, entry.name, "${header}${toolbar}${card}", "")
+    }
+    let data: Vec<u8> = try {
+        st.read_blob(entry.oid)?
+    } catch {
+        _ => return repo_error_page(m, ref_name, host, 500u16, "Blob error", "Failed to read this file's content.")
+    }
+    if has_nul(data.view_of()) {
+        let card: str = "<div class=\"card\">${bar}<div class=\"empty\">Binary file (${human_size(data.len())}) — not shown as text. <a href=\"${raw_url}\">Download raw</a></div></div>"
+        return html_response(200u16, entry.name, "${header}${toolbar}${card}", "")
+    }
+    let text: str = std.text.from_utf8_lossy(data.view_of())
+    let rows_out: (str, u64) = code_rows_html(text)
+    let line_rows: str = rows_out.0
+    let line_count: u64 = rows_out.1
+    let bar2: str = "<div class=\"blob-bar\"><div class=\"small muted\">${human_size(data.len())} · ${line_count} lines</div><div class=\"small muted mono\">${escape_html(rel_path)}</div></div>"
+    let card: str = "<div class=\"card\">${bar}${bar2}<div class=\"code-scroll\"><table class=\"code-table\"><tbody>${line_rows}</tbody></table></div></div>"
+    html_response(200u16, entry.name, "${header}${toolbar}${card}", "")
+}
+
+priv fn code_rows_html(text: str) -> (str, u64) {
+    let out: str = ""
+    let pos: u64 = 0u64
+    let line_no: u64 = 1u64
+    while pos < text.len() && line_no <= 50_000u64 {
+        let nl: u64 = std.bytes.find_byte(text, pos, text.len(), '\n')
+        let end: u64 = if nl < text.len() { nl } else { text.len() }
+        let trim_end: u64 = if end > pos && text.byte(end - 1u64) == '\r' { end - 1u64 } else { end }
+        let line: str = text[pos..trim_end]
+        out.push("<tr><td class=\"ln\">${line_no}</td><td class=\"code\">${escape_html(line)}</td></tr>")
+        pos = if nl < text.len() { nl + 1u64 } else { text.len() }
+        line_no += 1u64
+    }
+    (out, line_no - 1u64)
+}
+
+priv fn render_commits(m: RepoMatch, ref_name: str, page_arg: u64, host: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let st: git.object.Store = try {
+        git.object.Store.open(m.repo)?
+    } catch {
+        _ => return error_page(500u16, "Repository error", "Failed to open the repository object store.")
+    }
+    let page: u64 = if page_arg < 1u64 { 1u64 } else if page_arg > 1_000u64 { 1_000u64 } else { page_arg }
+    let resolved: Option<(git.Oid, git.object.Commit)> = resolve_commit_oid(m.repo, mut st, ref_name)
+    let .Some((start_oid, _)) = resolved else {
+        return repo_error_page(m, ref_name, host, 404u16, "Revision not found", "No commit found for revision '${ref_name}'.")
+    }
+    let page_size: u64 = 30u64
+    let walk_limit: u64 = page * page_size + 1u64
+    let opts: git.rev.WalkOptions = git.rev.WalkOptions { order: .CommitDate, max_count: walk_limit }
+    let w: git.rev.Walk = git.rev.Walk.new(opts)
+    w.push(start_oid)
+    let entries: Vec<git.rev.Entry> = try {
+        w.walk(mut st)?
+    } catch {
+        _ => []
+    }
+    let now_s: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let raw_start: u64 = (page - 1u64) * page_size
+    let start: u64 = if raw_start > entries.len() { entries.len() } else { raw_start }
+    let raw_end: u64 = page * page_size
+    let end: u64 = if raw_end > entries.len() { entries.len() } else { raw_end }
+    let has_next: bool = entries.len() > end
+    let has_prev: bool = page > 1u64
+
+    let rows: str = ""
+    for i in start..end {
+        let entry: git.rev.Entry = entries[i]
+        let summary: str = entry.commit.summary.clone()
+        let author_name: str = entry.commit.author.name.clone()
+        let ts: i64 = entry.commit.author.timestamp
+        let c_url: str = "${repo_base_href(m.slug)}/commit/${entry.oid.to_hex()}"
+        rows.push("<div class=\"commit-row\">")
+        rows.push(avatar_html(author_name))
+        rows.push("<div class=\"commit-main\"><div class=\"commit-line1\"><a class=\"commit-title\" href=\"${c_url}\">${escape_html(summary)}</a>")
+        rows.push("<a class=\"mono small\" href=\"${c_url}\">${short_oid_str(entry.oid)}</a></div>")
+        rows.push("<div class=\"commit-sub\">${escape_html(author_name)} committed ${escape_html(relative_time(ts, now_s))} · ${date_ymd(ts)}</div>")
+        rows.push("</div></div>")
+    }
+    if rows.len() == 0u64 {
+        rows.push("<div class=\"empty\">No commits found on this revision.</div>")
+    }
+    let pager: str = ""
+    if has_prev || has_next {
+        let base: str = "${repo_base_href(m.slug)}/commits/${slug_url_path(ref_name)}"
+        pager.push("<div class=\"pagination\">")
+        if has_prev {
+            pager.push("<a class=\"btn\" href=\"${base}?page=${page - 1u64}\">Newer</a>")
+        } else {
+            pager.push("<span></span>")
+        }
+        if has_next {
+            pager.push("<a class=\"btn\" href=\"${base}?page=${page + 1u64}\">Older</a>")
+        }
+        pager.push("</div>")
+    }
+    let card: str = "<div class=\"card\"><div class=\"card-header\"><h3>Commit history on ${escape_html(ref_name)}</h3></div>${rows}${pager}</div>"
+    let header: str = repo_header_html(m.slug, m.repo, "commits", ref_name, host)
+    html_response(200u16, "Commits · ${display_slug(m.slug)}", "${header}${card}", "")
+}
+
+priv fn parse_hunk_line(line: str) -> Option<(u64, u64)> {
+    if !std.text.starts_with(line, "@@ -") {
+        return .None
+    }
+    let rest: str = line[4u64..line.len()]
+    let sp: u64 = std.bytes.find_byte(rest, 0u64, rest.len(), ' ')
+    if sp >= rest.len() || sp < 1u64 {
+        return .None
+    }
+    let a_part_full: str = rest[0u64..sp]
+    let comma_a: u64 = std.bytes.find_byte(a_part_full, 0u64, a_part_full.len(), ',')
+    let a_digits: str = if comma_a < a_part_full.len() { a_part_full[0u64..comma_a] } else { a_part_full }
+    if sp + 2u64 >= rest.len() || rest.byte(sp + 1u64) != '+' {
+        return .None
+    }
+    let b_rest: str = rest[sp + 2u64..rest.len()]
+    let end_b: u64 = std.bytes.find_byte(b_rest, 0u64, b_rest.len(), ' ')
+    if end_b == 0u64 {
+        return .None
+    }
+    let b_part_full: str = b_rest[0u64..end_b]
+    let comma_b: u64 = std.bytes.find_byte(b_part_full, 0u64, b_part_full.len(), ',')
+    let b_digits: str = if comma_b < b_part_full.len() { b_part_full[0u64..comma_b] } else { b_part_full }
+    try {
+        let a_n: u64 = std.num.parse_u64(a_digits)?
+        let b_n: u64 = std.num.parse_u64(b_digits)?
+        .Some((a_n, b_n))
+    } catch {
+        _ => .None,
+    }
+}
+
+/// Renders one file patch into diff rows and returns `(rows_html, added, deleted, rendered_ok)`.
+priv fn patch_rows_html(patch: [u8]) -> (str, u64, u64) {
+    let text: str = std.text.from_utf8_lossy(patch)
+    let rows: str = ""
+    let pos: u64 = 0u64
+    let old_no: u64 = 0u64
+    let new_no: u64 = 0u64
+    let in_hunk: bool = false
+    let adds: u64 = 0u64
+    let dels: u64 = 0u64
+    let rendered_rows: u64 = 0u64
+    while pos < text.len() && rendered_rows < 4_000u64 {
+        let nl: u64 = std.bytes.find_byte(text, pos, text.len(), '\n')
+        let end: u64 = if nl < text.len() { nl } else { text.len() }
+        let trim_end: u64 = if end > pos && text.byte(end - 1u64) == '\r' { end - 1u64 } else { end }
+        let line: str = text[pos..trim_end]
+        pos = if nl < text.len() { nl + 1u64 } else { text.len() }
+        if std.text.starts_with(line, "@@ -") {
+            in_hunk = true
+            if parse_hunk_line(line) is .Some((a0, b0)) {
+                old_no = a0
+                new_no = b0
+            }
+            rows.push("<tr class=\"hunk\"><td colspan=\"3\">${escape_html(line)}</td></tr>")
+            rendered_rows += 1u64
+            continue
+        }
+        if !in_hunk {
+            if std.text.starts_with(line, "diff --git") || std.text.starts_with(line, "index ")
+                || std.text.starts_with(line, "--- ") || std.text.starts_with(line, "+++ ") {
+                continue
+            }
+            if line.len() > 0u64 {
+                rows.push("<tr class=\"dmeta\"><td colspan=\"3\">${escape_html(line)}</td></tr>")
+                rendered_rows += 1u64
+            }
+            continue
+        }
+        if std.text.starts_with(line, "\\") {
+            rows.push("<tr class=\"dmeta\"><td colspan=\"3\">${escape_html(line)}</td></tr>")
+            rendered_rows += 1u64
+            continue
+        }
+        let first: u8 = if line.len() > 0u64 { line.byte(0u64) } else { 32u8 }
+        let body: str = if line.len() > 0u64 { line[1u64..line.len()] } else { "" }
+        if first == '+' {
+            rows.push("<tr class=\"add\"><td class=\"ln\"></td><td class=\"ln\">${new_no}</td><td class=\"dcode\">+${escape_html(body)}</td></tr>")
+            new_no += 1u64
+            adds += 1u64
+        } else if first == '-' {
+            rows.push("<tr class=\"del\"><td class=\"ln\">${old_no}</td><td class=\"ln\"></td><td class=\"dcode\">-${escape_html(body)}</td></tr>")
+            old_no += 1u64
+            dels += 1u64
+        } else {
+            rows.push("<tr><td class=\"ln\">${old_no}</td><td class=\"ln\">${new_no}</td><td class=\"dcode\"> ${escape_html(body)}</td></tr>")
+            old_no += 1u64
+            new_no += 1u64
+        }
+        rendered_rows += 1u64
+    }
+    (rows, adds, dels)
+}
+
+priv fn delta_kind_label(kind: git.diff.DeltaKind) -> str {
+    match kind {
+        .Added => "Added",
+        .Deleted => "Deleted",
+        .Modified => "Modified",
+        .TypeChanged => "Type changed",
+    }
+}
+
+/// Returns `(file_card_html, added, deleted)`.
+priv fn one_file_diff_card(mut st: git.object.Store, slug: str, d: git.diff.FileDiff, commit_hex: str) -> (str, u64, u64) needs { std.sys.Fs } {
+    let old_data: Vec<u8> = if d.old_oid is .Some(oo) {
+        try { st.read_blob(oo)? } catch { _ => [] }
+    } else { [] }
+    let new_data: Vec<u8> = if d.new_oid is .Some(no) {
+        try { st.read_blob(no)? } catch { _ => [] }
+    } else { [] }
+    let patch: std.bytes.Bytes = git.diff.format_file_patch(
+        d.path, d.old_mode, d.new_mode, d.old_oid, d.new_oid,
+        old_data.view_of(), new_data.view_of(), 3u64,
+    )
+    let parts: (str, u64, u64) = patch_rows_html(patch.view_of())
+    let rows: str = parts.0
+    let adds: u64 = parts.1
+    let dels: u64 = parts.2
+    let label: str = delta_kind_label(d.kind)
+    let name_html: str = if !(d.kind is .Deleted) {
+        "<a href=\"${src_href(slug, commit_hex, d.path)}\">${escape_html(d.path)}</a>"
+    } else {
+        "<span>${escape_html(d.path)}</span>"
+    }
+    let body_rows: str = if rows.len() == 0u64 {
+        "<tr class=\"dmeta\"><td colspan=\"3\">Binary file or mode-only change.</td></tr>"
+    } else { rows }
+    let card: str = "<div class=\"card\"><div class=\"card-header\"><h3 class=\"mono\">${name_html}</h3><div class=\"diff-stat\"><span class=\"badge\">${label}</span> <span class=\"diff-add-num\">+${adds}</span> <span class=\"diff-del-num\">−${dels}</span></div></div><div class=\"code-scroll\"><table class=\"diff-table\"><tbody>${body_rows}</tbody></table></div></div>"
+    (card, adds, dels)
+}
+
+priv fn render_commit_detail(m: RepoMatch, rev: str, host: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let st: git.object.Store = try {
+        git.object.Store.open(m.repo)?
+    } catch {
+        _ => return error_page(500u16, "Repository error", "Failed to open the repository object store.")
+    }
+    let resolved: Option<(git.Oid, git.object.Commit)> = resolve_commit_oid(m.repo, mut st, rev)
+    let .Some((commit_oid, commit)) = resolved else {
+        return repo_error_page(m, rev, host, 404u16, "Commit not found", "No commit matches '${rev}'.")
+    }
+    let commit_hex: str = commit_oid.to_hex()
+    let summary: str = commit.summary
+    let message: str = commit.message.trim().clone()
+    let now_s: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let ts: i64 = commit.author.timestamp
+
+    let parents_html: str = ""
+    if commit.parents.len() > 0u64 {
+        parents_html.push("<div class=\"small muted\">Parents: ")
+        for p in commit.parents {
+            parents_html.push("<a class=\"mono\" href=\"${repo_base_href(m.slug)}/commit/${p.to_hex()}\">${short_oid_str(p)}</a> ")
+        }
+        parents_html.push("</div>")
+    }
+
+    let message_html: str = if message.len() > 0u64 && message != summary {
+        "<div class=\"commit-body-pre\">${escape_html(message)}</div>"
+    } else { "" }
+    let meta_card: str = "<div class=\"card\"><div class=\"commit-meta\"><h2>${escape_html(summary)}</h2>${message_html}<div class=\"small muted\">Author: <strong>${escape_html(commit.author.name)}</strong> &lt;${escape_html(commit.author.email)}&gt; · ${escape_html(relative_time(ts, now_s))} (${date_ymd(ts)})</div>${parents_html}<div class=\"small muted mono\">Commit ${escape_html(commit_hex)}</div></div></div>"
+
+    let old_tree: Option<git.Oid> = if commit.parents.len() > 0u64 {
+        commit_tree_for(st, commit.parents[0])
+    } else { .None }
+    let diffs: Vec<git.diff.FileDiff> = try {
+        git.diff.diff_trees(mut st, old_tree, .Some(commit.tree), git.diff.TreeDiffOptions.default())?
+    } catch {
+        _ => []
+    }
+
+    let cards: str = ""
+    let total_adds: u64 = 0u64
+    let total_dels: u64 = 0u64
+    let shown_files: u64 = 0u64
+    for d in diffs {
+        if shown_files >= 100u64 {
+            break
+        }
+        let part: (str, u64, u64) = one_file_diff_card(mut st, m.slug, d, commit_hex)
+        cards.push(part.0)
+        total_adds += part.1
+        total_dels += part.2
+        shown_files += 1u64
+    }
+    if diffs.len() == 0u64 {
+        cards.push("<div class=\"card\"><div class=\"empty\">No file changes in this commit.</div></div>")
+    } else if diffs.len() > shown_files {
+        cards.push("<div class=\"alert\">Showing ${shown_files} of ${diffs.len()} changed files.</div>")
+    }
+    let stats_bar: str = "<div class=\"toolbar\"><div><strong>${diffs.len()}</strong> changed file(s) · <span class=\"diff-add-num mono\">+${total_adds}</span> <span class=\"diff-del-num mono\">−${total_dels}</span></div><a class=\"btn\" href=\"${src_href(m.slug, commit_hex, "")}\">Browse files at this commit</a></div>"
+    let header: str = repo_header_html(m.slug, m.repo, "commits", commit_hex, host)
+    html_response(200u16, "Commit ${short_oid_str(commit_oid)} · ${display_slug(m.slug)}", "${header}${meta_card}${stats_bar}${cards}", "")
+}

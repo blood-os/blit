@@ -1,0 +1,1056 @@
+/// Gitea-like web interface for Blit/Git repositories: repository dashboard and search, code
+/// browser (trees, blobs, rendered README), commits, commit diffs, branches, tags, raw downloads,
+/// a small repository JSON API, and Git smart HTTP on the same origin (`gitserver`).
+namespace blit
+
+/// Configuration for the web interface layer.
+pub struct WebConfig {
+    pub git: gitserver.Config
+    pub title: str = "Blit"
+    pub max_file_bytes: u64 = 2_097_152u64
+}
+
+/// Default web configuration rooted at `project_root`.
+pub fn WebConfig.new(project_root: str) -> WebConfig {
+    WebConfig { git: gitserver.Config.new(project_root) }
+}
+
+/// One repository row on the dashboard.
+priv struct RepoSummary {
+    pub slug: str
+    pub description: str
+    pub default_branch: str
+    pub head_summary: str
+    pub head_author: str
+    pub head_ts: i64
+    pub has_commits: bool
+}
+
+priv struct RepoMatch {
+    pub slug: str
+    pub repo: git.Repo
+}
+
+@derive(std.Json)
+pub struct RepoWebInfo {
+    pub name: str
+    pub full_name: str
+    pub html_url: str
+    pub clone_url: str
+    pub default_branch: str
+    pub description: str
+}
+
+@derive(std.Json)
+pub struct RepoWebSearch {
+    pub ok: bool
+    pub data: Vec<RepoWebInfo>
+}
+
+@derive(std.Json)
+pub struct RepoWebHealth {
+    pub ok: bool
+    pub service: str
+}
+
+// ---------------------------------------------------------------------------------------------
+// Escaping, URL encoding, and small formatting helpers
+// ---------------------------------------------------------------------------------------------
+
+/// Concatenates string pieces without `+` (Blood uses interpolation or append).
+priv fn cat(parts: [str]) -> str {
+    let out: str = ""
+    for p in parts {
+        out.push(p)
+    }
+    out
+}
+
+/// Escapes HTML text and double-quoted attribute values.
+priv fn escape_html(s: str) -> str {
+    let out: str = ""
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == '&' || b == '<' || b == '>' || b == '"' || b == 39u8 {
+            if i > start {
+                out.push(s[start..i])
+            }
+            if b == '&' {
+                out.push("&amp;")
+            } else if b == '<' {
+                out.push("&lt;")
+            } else if b == '>' {
+                out.push("&gt;")
+            } else if b == '"' {
+                out.push("&quot;")
+            } else {
+                out.push("&#39;")
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < s.len() {
+        out.push(s[start..s.len()])
+    }
+    out
+}
+
+/// Percent-encodes one URL path segment (or query value), keeping RFC 3986 unreserved bytes.
+priv fn encode_seg(s: str) -> str {
+    let hex: str = "0123456789ABCDEF"
+    let out: str = ""
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let ok: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if ok {
+            out.push(s[i..i + 1u64])
+        } else {
+            let hi: u64 = (b >> 4u8).to_u64()
+            let lo: u64 = (b & 0x0Fu8).to_u64()
+            out.push("%")
+            out.push(hex[hi..hi + 1u64])
+            out.push(hex[lo..lo + 1u64])
+        }
+    }
+    out
+}
+
+/// Percent-decodes one raw URL segment.
+priv fn decode_seg(raw: str) -> str {
+    let out: str = ""
+    std.enc.push_percent_decode_lossy(mut out, raw)
+    out
+}
+
+/// URL path for a repo slug (`owner/repo` keeps its `/` separators, segments encoded).
+priv fn slug_url_path(slug: str) -> str {
+    let out: str = ""
+    for part in slug.split("/") {
+        if out.len() > 0u64 {
+            out.push("/")
+        }
+        out.push(encode_seg(part))
+    }
+    out
+}
+
+priv fn repo_base_href(slug: str) -> str {
+    "/${slug_url_path(slug)}"
+}
+
+priv fn src_href(slug: str, ref_name: str, rel_path: str) -> str {
+    let base: str = "${repo_base_href(slug)}/src/${slug_url_path(ref_name)}"
+    if rel_path.len() == 0u64 {
+        return base
+    }
+    "${base}/${slug_url_path(rel_path)}"
+}
+
+priv fn raw_href(slug: str, ref_name: str, rel_path: str) -> str {
+    "${repo_base_href(slug)}/raw/${slug_url_path(ref_name)}/${slug_url_path(rel_path)}"
+}
+
+/// Splits path segments after `src` or `raw` into `(ref_name, rel_path)`, choosing the longest
+/// leading prefix that resolves to a commit so branch names like `feature/web` need no `%2F`.
+priv fn split_ref_path(repo: git.Repo, segs: [str]) -> (str, str) needs { std.sys.Fs } {
+    let full: str = join_seg_range(segs, 0u64, segs.len())
+    if segs.len() == 0u64 {
+        return (full, "")
+    }
+    let store_opt: Option<git.object.Store> = try {
+        .Some(git.object.Store.open(repo)?)
+    } catch {
+        _ => .None
+    }
+    let .Some(store) = store_opt else { return (full, "") }
+    let mut_len: u64 = segs.len()
+    while mut_len > 0u64 {
+        let cand: str = join_seg_range(segs, 0u64, mut_len)
+        if resolve_commit_oid(repo, mut store, cand) is .Some(_) {
+            let tail: str = join_seg_range(segs, mut_len, segs.len())
+            return (cand, tail)
+        }
+        mut_len -= 1u64
+    }
+    (full, "")
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out: str = ""
+    let start: u64 = 0u64
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            if i > start {
+                out.push(s[start..i])
+            }
+            out.push_byte(b + 32u8)
+            start = i + 1u64
+        }
+    }
+    if start < s.len() {
+        out.push(s[start..s.len()])
+    }
+    out
+}
+
+/// Splits a URL path on `/` and percent-decodes each segment. Returns `.None` for traversal,
+/// NUL, backslash, or empty-decoded segments.
+priv fn url_segments(raw_path: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    for part in raw_path.split("/") {
+        if part.len() == 0u64 {
+            continue
+        }
+        let dec: str = decode_seg(part)
+        if dec.len() == 0u64 || std.text.contains(dec, "..") || std.text.contains(dec, "\\") {
+            for i in 0..dec.len() {
+                if dec.byte(i) == 0u8 {
+                    return .None
+                }
+            }
+            return .None
+        }
+        out.push(dec)
+    }
+    .Some(out)
+}
+
+priv fn join_seg_range(segs: [str], start: u64, end: u64) -> str {
+    let out: str = ""
+    let last: u64 = if end > segs.len() { segs.len() } else { end }
+    for i in start..last {
+        if i > start {
+            out.push("/")
+        }
+        out.push(segs[i].clone())
+    }
+    out
+}
+
+priv fn query_param(query: str, key: str) -> str {
+    let pairs: Vec<(str, str)> = http.Form.parse(query)
+    http.Form.get_cloned(pairs.view_of(), key) ?? ""
+}
+
+priv fn query_u64(query: str, key: str, default_val: u64) -> u64 {
+    let raw: str = query_param(query, key)
+    if raw.len() == 0u64 {
+        return default_val
+    }
+    try {
+        std.num.parse_u64(raw)?
+    } catch {
+        _ => default_val,
+    }
+}
+
+priv fn has_nul(data: [u8]) -> bool {
+    let n: u64 = if data.len() < 8192u64 { data.len() } else { 8192u64 }
+    std.bytes.find_byte(data, 0u64, n, 0u8) < n
+}
+
+priv fn human_size(n: u64) -> str {
+    if n < 1024u64 {
+        return "${n} B"
+    }
+    if n < 1_048_576u64 {
+        let whole: u64 = n / 1024u64
+        let tenth: u64 = ((n % 1024u64) * 10u64) / 1024u64
+        return "${whole}.${tenth} KB"
+    }
+    let whole: u64 = n / 1_048_576u64
+    let tenth: u64 = ((n % 1_048_576u64) * 10u64) / 1_048_576u64
+    "${whole}.${tenth} MB"
+}
+
+/// Short relative age label for a unix timestamp.
+priv fn relative_time(ts: i64, now_s: i64) -> str {
+    let delta: i64 = now_s - ts
+    if delta < 45i64 {
+        return "just now"
+    }
+    if delta < 3_600i64 {
+        let m: i64 = delta / 60i64
+        return if m == 1i64 { "1 minute ago" } else { "${m} minutes ago" }
+    }
+    if delta < 86_400i64 {
+        let h: i64 = delta / 3_600i64
+        return if h == 1i64 { "1 hour ago" } else { "${h} hours ago" }
+    }
+    if delta < 2_592_000i64 {
+        let d: i64 = delta / 86_400i64
+        return if d == 1i64 { "yesterday" } else { "${d} days ago" }
+    }
+    if delta < 31_536_000i64 {
+        let mo: i64 = delta / 2_592_000i64
+        return if mo <= 1i64 { "1 month ago" } else { "${mo} months ago" }
+    }
+    let y: i64 = delta / 31_536_000i64
+    if y <= 1i64 { "1 year ago" } else { "${y} years ago" }
+}
+
+/// `YYYY-MM-DD` in UTC for a unix timestamp (civil-from-days).
+priv fn date_ymd(ts: i64) -> str {
+    let days: i64 = ts / 86_400i64
+    let z: i64 = days + 719_468i64
+    let era: i64 = if z >= 0i64 { z } else { z - 146_096i64 } / 146_097i64
+    let doe: i64 = z - era * 146_097i64
+    let yoe: i64 = (doe - doe / 1_460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let yr: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let day: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let month: i64 = mp + if mp < 10i64 { 3i64 } else { -9i64 }
+    let final_yr: i64 = if month <= 2i64 { yr + 1i64 } else { yr }
+    let mm: str = if month < 10i64 { "0${month}" } else { "${month}" }
+    let dd: str = if day < 10i64 { "0${day}" } else { "${day}" }
+    "${final_yr}-${mm}-${dd}"
+}
+
+priv fn initials_of(name: str) -> str {
+    let out: str = ""
+    let count: u64 = 0u64
+    let pick: bool = true
+    for i in 0..name.len() {
+        if count >= 2u64 {
+            break
+        }
+        let b: u8 = name.byte(i)
+        let sep: bool = b == ' ' || b == '.' || b == '-' || b == '_'
+        if sep {
+            pick = true
+        } else if pick {
+            if b < 128u8 {
+                out.push_byte(b)
+            } else {
+                out.push("?")
+            }
+            count += 1u64
+            pick = false
+        }
+    }
+    if out.len() == 0u64 { "?" } else { out }
+}
+
+priv fn short_oid_str(oid: git.Oid) -> str {
+    oid.short_hex(8u64)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Repository discovery and exact opening (no upward parent discovery)
+// ---------------------------------------------------------------------------------------------
+
+/// Opens a repository rooted exactly at `path`: either a bare repo there or a `.git` worktree
+/// whose resolved root is `path` itself. Never treats a plain subdirectory of a repo as a repo.
+priv fn open_repo_exact(path: str) -> Option<git.Repo> needs { std.sys.Fs } {
+    let abs: str = try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        _ => return .None,
+    }
+    if try_open_bare(abs) is .Some(bare_repo) {
+        return .Some(bare_repo)
+    }
+    let dot_git: str = std.path.join(abs, ".git")
+    let has_dotgit: bool = try {
+        std.sys.Fs.exists(dot_git)?
+    } catch {
+        _ => false,
+    }
+    if !has_dotgit {
+        return .None
+    }
+    try {
+        let r: git.Repo = git.discover(abs)?
+        let rroot: str = std.sys.Fs.resolve(r.root)?
+        if rroot == abs {
+            return .Some(r)
+        }
+    } catch {
+        _ => ()
+    }
+    .None
+}
+
+/// `git.open_bare` helper adapted to Option: returns Some only for a bare repo directly at path.
+priv fn try_open_bare(path: str) -> Option<git.Repo> needs { std.sys.Fs } {
+    try {
+        .Some(git.open_bare(path)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+priv fn repo_description(repo: git.Repo) -> str needs { std.sys.Fs } {
+    let p: str = std.path.join(repo.common_dir, "description")
+    let raw: str = try {
+        std.sys.Fs.read_text(p)?
+    } catch {
+        _ => return "",
+    }
+    let t: str = raw.trim().clone()
+    if std.text.starts_with(t, "Unnamed repository") {
+        return ""
+    }
+    t
+}
+
+priv fn summarize_repo(slug: str, repo: git.Repo) -> RepoSummary needs { std.sys.Fs } {
+    let b_opt: Option<str> = try {
+        git.refs.head_branch(repo)?
+    } catch {
+        _ => .None
+    }
+    let branch: str = b_opt ?? "HEAD"
+    let desc: str = repo_description(repo)
+    let store: git.object.Store = try {
+        git.object.Store.open(repo)?
+    } catch {
+        _ => return RepoSummary {
+            slug: slug.clone(), description: desc, default_branch: branch, head_summary: "",
+            head_author: "", head_ts: 0i64, has_commits: false,
+        }
+    }
+    let head_oid: Option<git.Oid> = try {
+        git.refs.resolve_head(repo)?
+    } catch {
+        _ => .None
+    }
+    if head_oid is .Some(hoid) {
+        if read_commit_info(store, hoid) is .Some(ci) {
+            return RepoSummary {
+                slug: slug.clone(), description: desc, default_branch: branch,
+                head_summary: ci.summary, head_author: ci.author.name, head_ts: ci.author.timestamp,
+                has_commits: true,
+            }
+        }
+    }
+    RepoSummary {
+        slug: slug.clone(), description: desc, default_branch: branch,
+        head_summary: "", head_author: "", head_ts: 0i64, has_commits: false,
+    }
+}
+
+priv fn scan_repos_dir(rel_dir: str, depth: u64, root: str, mut out: Vec<RepoSummary>) needs { std.sys.Fs } {
+    if out.len() >= 2_000u64 || depth > 3u64 {
+        return
+    }
+    let abs_dir: str = if rel_dir.len() == 0u64 {
+        root.clone()
+    } else {
+        std.path.join(root, rel_dir)
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(abs_dir)?
+    } catch {
+        _ => return
+    }
+    entries.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering { a.name.cmp(b.name) })
+    for e in entries {
+        if out.len() >= 2_000u64 {
+            return
+        }
+        if e.hidden || std.text.starts_with(e.name, ".") || !(e.kind is .Dir) {
+            continue
+        }
+        let child_rel: str = if rel_dir.len() == 0u64 { e.name.clone() } else { "${rel_dir}/${e.name}" }
+        let child_abs: str = std.path.join(abs_dir, e.name)
+        if open_repo_exact(child_abs) is .Some(repo) {
+            out.push(summarize_repo(child_rel, repo))
+            continue
+        }
+        if depth < 2u64 {
+            scan_repos_dir(child_rel, depth + 1u64, root, mut out)
+        }
+    }
+}
+
+priv fn collect_repo_summaries(root: str) -> Vec<RepoSummary> needs { std.sys.Fs } {
+    let out: Vec<RepoSummary> = []
+    scan_repos_dir("", 0u64, root, mut out)
+    out.sort_by(|a: RepoSummary, b: RepoSummary| -> std.Ordering { a.slug.cmp(b.slug) })
+    out
+}
+
+priv fn default_ref_name(repo: git.Repo) -> str needs { std.sys.Fs } {
+    let b: Option<str> = try {
+        git.refs.head_branch(repo)?
+    } catch {
+        _ => .None
+    }
+    b ?? "HEAD"
+}
+
+priv fn branch_names(repo: git.Repo) -> Vec<str> needs { std.sys.Fs } {
+    let refs: Vec<git.refs.Ref> = try {
+        git.refs.list_branches(repo)?
+    } catch {
+        _ => []
+    }
+    let out: Vec<str> = []
+    for r in refs {
+        if std.text.starts_with(r.name, "refs/heads/") {
+            out.push(r.name[11u64..r.name.len()].clone())
+        }
+    }
+    out.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b) })
+    out
+}
+
+priv fn tag_refs(repo: git.Repo) -> Vec<git.refs.Ref> needs { std.sys.Fs } {
+    try {
+        git.refs.list_tags(repo)?
+    } catch {
+        _ => []
+    }
+}
+
+/// Opens a matching repo directory under project root, returning its canonical slug and Repo.
+priv fn find_repo_match(cfg: gitserver.Config, slug: str) -> Option<RepoMatch> needs { std.sys.Fs } {
+    if slug.len() == 0u64 {
+        return .None
+    }
+    let resolved: Option<str> = gitserver.resolve_repo_path(cfg.project_root, slug)
+    if resolved is .None {
+        return .None
+    }
+    let .Some(abs_path) = resolved else { return .None }
+    if open_repo_exact(abs_path) is .Some(repo) {
+        return .Some(RepoMatch { slug: slug.clone(), repo })
+    }
+    .None
+}
+
+/// Finds the longest leading segment prefix that resolves to an exact repository under root.
+priv fn locate_repo_in_segments(cfg: gitserver.Config, segs: [str]) -> Option<(u64, RepoMatch)> needs { std.sys.Fs } {
+    if segs.len() == 0u64 {
+        return .None
+    }
+    let mut_k: u64 = segs.len()
+    while mut_k > 0u64 {
+        let candidate: str = join_seg_range(segs, 0u64, mut_k)
+        if find_repo_match(cfg, candidate) is .Some(m) {
+            return .Some((mut_k, m))
+        }
+        mut_k -= 1u64
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// HTML chrome and shared cards
+// ---------------------------------------------------------------------------------------------
+
+priv fn html_response(status: u16, title: str, body_html: str, active_nav: str) -> http.Response {
+    let search_placeholder: str = "Search repositories..."
+    let explore_cls: str = if active_nav == "explore" { "active" } else { "" }
+    let doc: str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+    let head_extra: str = cat([
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
+        "<title>", escape_html(title), " · Blit</title>",
+        "<link rel=\"stylesheet\" href=\"/assets/style.css\">",
+        "<link rel=\"icon\" href=\"data:,\"></head><body>",
+    ])
+    let nav: str = cat([
+        "<header class=\"topbar\"><div class=\"topbar-inner\">",
+        "<a class=\"brand\" href=\"/\"><span class=\"brand-mark\">B</span>Blit</a>",
+        "<nav class=\"topnav\"><a class=\"", explore_cls, "\" href=\"/explore\">Explore</a></nav>",
+        "<form class=\"search-form\" action=\"/explore\" method=\"get\">",
+        "<input class=\"search-input\" type=\"search\" name=\"q\" placeholder=\"", search_placeholder, "\" aria-label=\"Search repositories\">",
+        "</form></div></header>",
+    ])
+    let tail: str = "</main><footer class=\"footer\">Powered by Blit · Git-compatible repositories and smart HTTP</footer></body></html>"
+    let full: str = cat([doc, head_extra, nav, "<main class=\"container\">", body_html.clone(), tail])
+    let r: http.Response = http.Response.text(status, full).with_content_type("text/html; charset=utf-8")
+    secure_headers(move r)
+}
+
+priv fn secure_headers(move r: http.Response) -> http.Response {
+    r.with_header("X-Content-Type-Options", "nosniff")
+        .with_header("X-Frame-Options", "DENY")
+        .with_header("Content-Security-Policy", "default-src 'self'; script-src 'none'; style-src 'self'; img-src 'self' http: https: data:; object-src 'none'; base-uri 'none'")
+}
+
+priv fn error_page(status: u16, title: str, message: str) -> http.Response {
+    let body: str = cat([
+        "<div class=\"card\"><div class=\"card-body\"><div class=\"page-head\">",
+        "<h1>", escape_html(title), "</h1><p>", escape_html(message), "</p></div>",
+        "<a class=\"btn\" href=\"/\">Back to repositories</a></div></div>",
+    ])
+    html_response(status, title, body, "")
+}
+
+priv fn not_found_repo() -> http.Response {
+    error_page(404u16, "Repository not found", "The requested repository does not exist or is not accessible.")
+}
+
+priv fn not_found_page() -> http.Response {
+    error_page(404u16, "Page not found", "The requested page could not be found.")
+}
+
+priv fn display_slug(slug: str) -> str {
+    if std.text.ends_with(slug, ".git") && slug.len() > 4u64 {
+        return slug[0u64..slug.len() - 4u64].clone()
+    }
+    slug.clone()
+}
+
+priv fn repo_header_html(slug: str, repo: git.Repo, active: str, current_ref: str, host: str) -> str needs { std.sys.Fs } {
+    let disp: str = display_slug(slug)
+    let cut: u64 = disp.len()
+    for i in 0..disp.len() {
+        if disp.byte(i) == '/' {
+            cut = i
+        }
+    }
+    let title_html: str = if cut < disp.len() {
+        cat(["<span class=\"owner\">", escape_html(disp[0u64..cut]), " / </span>", escape_html(disp[cut + 1u64..])])
+    } else {
+        escape_html(disp)
+    }
+    let desc: str = repo_description(repo)
+    let desc_html: str = if desc.len() > 0u64 { "<p class=\"repo-desc\">${escape_html(desc)}</p>" } else { "" }
+    let clone_url: str = "http://${host}/${slug_url_path(slug)}"
+    let base: str = repo_base_href(slug)
+    let ref_for_commits: str = if current_ref.len() > 0u64 { current_ref } else { default_ref_name(repo) }
+    let code_cls: str = if active == "code" { "tab active" } else { "tab" }
+    let commits_cls: str = if active == "commits" { "tab active" } else { "tab" }
+    let branches_cls: str = if active == "branches" { "tab active" } else { "tab" }
+    let tags_cls: str = if active == "tags" { "tab active" } else { "tab" }
+    let branch_count: u64 = branch_names(repo).len()
+    let tag_count: u64 = tag_refs(repo).len()
+    let out: str = "<div class=\"repo-header\"><div class=\"repo-title-row\"><div>"
+    out.push("<h1 class=\"repo-title\">${title_html}</h1>${desc_html}</div>")
+    out.push("<div class=\"clone-box\"><span class=\"clone-label\">Git</span>")
+    out.push("<input class=\"clone-url\" readonly value=\"${escape_html(clone_url)}\" aria-label=\"Git clone URL\"></div>")
+    out.push("</div><nav class=\"tabs\">")
+    out.push("<a class=\"${code_cls}\" href=\"${base}\">Code</a>")
+    out.push("<a class=\"${commits_cls}\" href=\"${base}/commits/${slug_url_path(ref_for_commits)}\">Commits</a>")
+    out.push("<a class=\"${branches_cls}\" href=\"${base}/branches\">Branches<span class=\"tab-count\">${branch_count}</span></a>")
+    out.push("<a class=\"${tags_cls}\" href=\"${base}/tags\">Tags<span class=\"tab-count\">${tag_count}</span></a>")
+    out.push("</nav></div>")
+    out
+}
+
+priv fn branch_picker_html(slug: str, current_ref: str, branches: [str]) -> str {
+    let out: str = "<details class=\"branch-picker\"><summary>Branch: <strong>${escape_html(current_ref)}</strong></summary><div class=\"branch-menu\">"
+    let shown: u64 = 0u64
+    for b in branches {
+        if shown >= 150u64 {
+            break
+        }
+        let cls: str = if b == current_ref { " class=\"selected\"" } else { "" }
+        out.push("<a${cls} href=\"${src_href(slug, b, "")}\">${escape_html(b)}</a>")
+        shown += 1u64
+    }
+    out.push("</div></details>")
+    out
+}
+
+priv fn avatar_html(name: str) -> str {
+    "<div class=\"avatar\">${escape_html(initials_of(name))}</div>"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pages: dashboard, branches, tags, JSON API
+// ---------------------------------------------------------------------------------------------
+
+priv fn render_dashboard(cfg: gitserver.Config, query: str, host: str, explore: bool) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let q: str = query_param(query, "q").trim().clone()
+    let ql: str = ascii_lower(q)
+    let all: Vec<RepoSummary> = collect_repo_summaries(cfg.project_root)
+    let now_s: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let cards: str = ""
+    let shown: u64 = 0u64
+    for s in all {
+        if ql.len() > 0u64 && !std.text.contains(ascii_lower(s.slug), ql) {
+            continue
+        }
+        shown += 1u64
+        let base: str = repo_base_href(s.slug)
+        let desc: str = if s.description.len() > 0u64 { s.description } else { "Git repository" }
+        let head_text: str = if s.has_commits { s.head_summary } else { "No commits yet" }
+        let age: str = if s.has_commits { relative_time(s.head_ts, now_s) } else { "" }
+        cards.push("<div class=\"card repo-card\"><div class=\"repo-card-body\">")
+        cards.push("<h3><a href=\"${base}\">${escape_html(display_slug(s.slug))}</a></h3>")
+        cards.push("<p class=\"repo-card-desc\">${escape_html(desc)}</p>")
+        cards.push("<div class=\"repo-meta\"><span class=\"badge badge-green\">${escape_html(s.default_branch)}</span>")
+        if s.has_commits {
+            cards.push("<span>by ${escape_html(s.head_author)} · ${escape_html(age)}</span>")
+        }
+        cards.push("</div></div>")
+        cards.push("<div class=\"repo-card-foot\"><a class=\"commit-summary-link\" href=\"${base}\">${escape_html(head_text)}</a></div></div>")
+    }
+    let heading: str = if explore { "Explore repositories" } else { "Repositories" }
+    let noun: str = if shown == 1u64 { "repository" } else { "repositories" }
+    let sub: str = if q.len() > 0u64 {
+        "${shown} ${noun} matched \"${q}\""
+    } else {
+        "${shown} ${noun} hosted here · push or clone with Git smart HTTP"
+    }
+    let body: str = "<div class=\"page-head\"><h1>${escape_html(heading)}</h1><p>${escape_html(sub)}</p></div>"
+    let content: str = if shown == 0u64 {
+        let hint: str = if q.len() > 0u64 { "No repositories matched your search." } else { "No Git repositories found yet. Point Blit at a directory containing bare (<name>.git) or working-tree repositories, or push one over HTTP." }
+        "<div class=\"card\"><div class=\"empty\">${escape_html(hint)}</div></div>"
+    } else {
+        "<div class=\"repo-grid\">${cards}</div>"
+    }
+    html_response(200u16, heading, "${body}${content}", if explore || q.len() > 0u64 { "explore" } else { "" })
+}
+
+priv fn render_branches_page(m: RepoMatch, host: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let now_s: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let head_branch: str = default_ref_name(m.repo)
+    let names: Vec<str> = branch_names(m.repo)
+    let st: git.object.Store = try {
+        git.object.Store.open(m.repo)?
+    } catch {
+        _ => return error_page(500u16, "Repository error", "Failed to open the repository object store.")
+    }
+    let rows: str = ""
+    {
+        for b in names {
+            let full_ref: str = git.refs.branch_ref(b)
+            let oid_opt: Option<git.Oid> = try {
+                .Some(git.refs.resolve_ref(m.repo, full_ref)?)
+            } catch {
+                _ => .None
+            }
+            let brief: Option<CommitInfo> = if oid_opt is .Some(oid) {
+                read_commit_info(st, oid)
+            } else { .None }
+            let (summary, ts): (str, i64) = match brief {
+                .Some(bi) => (bi.summary.clone(), bi.author.timestamp),
+                .None => ("", 0i64),
+            }
+            let commit_cell: str = if oid_opt is .Some(oid) {
+                "<a class=\"mono\" href=\"${repo_base_href(m.slug)}/commit/${oid.to_hex()}\">${short_oid_str(oid)}</a>"
+            } else { "<span class=\"muted\">—</span>" }
+            let def_badge: str = if b == head_branch { " <span class=\"badge badge-green\">default</span>" } else { "" }
+            rows.push("<tr><td><a href=\"${src_href(m.slug, b, "")}\">${escape_html(b)}</a>${def_badge}</td>")
+            rows.push("<td>${commit_cell}</td>")
+            rows.push("<td><span class=\"small\">${escape_html(summary)}</span></td>")
+            rows.push("<td class=\"small muted\">${escape_html(if ts != 0i64 { relative_time(ts, now_s) } else { "" })}</td></tr>")
+        }
+    }
+    let body_rows: str = if rows.len() == 0u64 {
+        "<tr><td colspan=\"4\"><div class=\"empty\">No branches yet.</div></td></tr>"
+    } else { rows }
+    let content: str = "<div class=\"card\"><div class=\"card-header\"><h3>Branches</h3></div><table><thead><tr><th>Branch</th><th>Commit</th><th>Summary</th><th>Updated</th></tr></thead><tbody>${body_rows}</tbody></table></div>"
+    let header: str = repo_header_html(m.slug, m.repo, "branches", "", host)
+    html_response(200u16, "Branches · ${display_slug(m.slug)}", "${header}${content}", "")
+}
+
+priv fn render_tags_page(m: RepoMatch, host: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let now_s: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let refs: Vec<git.refs.Ref> = tag_refs(m.repo)
+    let st: git.object.Store = try {
+        git.object.Store.open(m.repo)?
+    } catch {
+        _ => return error_page(500u16, "Repository error", "Failed to open the repository object store.")
+    }
+    let rows: str = ""
+    {
+        for r in refs {
+            let tag_name: str = if std.text.starts_with(r.name, "refs/tags/") { r.name[10u64..r.name.len()].clone() } else { r.name.clone() }
+            let peeled: Option<git.Oid> = try {
+                .Some(git.rev.rev_parse(m.repo, mut st, tag_name)?)
+            } catch {
+                _ => .None
+            }
+            let commit_oid: Option<git.Oid> = if peeled is .Some(oid) {
+                try {
+                    let pair: (git.Oid, git.object.Commit) = st.peel_to_commit(oid)?
+                    .Some(pair.0)
+                } catch {
+                    _ => .None
+                }
+            } else { .None }
+            let brief: Option<CommitInfo> = if commit_oid is .Some(cid) {
+                read_commit_info(st, cid)
+            } else { .None }
+            let (summary, ts): (str, i64) = match brief {
+                .Some(bi) => (bi.summary.clone(), bi.author.timestamp),
+                .None => ("", 0i64),
+            }
+            let oid_text: str = if commit_oid is .Some(cid) {
+                "<a class=\"mono\" href=\"${repo_base_href(m.slug)}/commit/${cid.to_hex()}\">${short_oid_str(cid)}</a>"
+            } else { "<span class=\"muted\">—</span>" }
+            rows.push("<tr><td><a href=\"${src_href(m.slug, tag_name, "")}\">${escape_html(tag_name)}</a></td>")
+            rows.push("<td>${oid_text}</td><td class=\"small\">${escape_html(summary)}</td>")
+            rows.push("<td class=\"small muted\">${escape_html(if ts != 0i64 { relative_time(ts, now_s) } else { "" })}</td></tr>")
+        }
+    }
+    let body_rows: str = if rows.len() == 0u64 {
+        "<tr><td colspan=\"4\"><div class=\"empty\">No tags yet.</div></td></tr>"
+    } else { rows }
+    let content: str = "<div class=\"card\"><div class=\"card-header\"><h3>Tags</h3></div><table><thead><tr><th>Tag</th><th>Commit</th><th>Summary</th><th>Date</th></tr></thead><tbody>${body_rows}</tbody></table></div>"
+    let header: str = repo_header_html(m.slug, m.repo, "tags", "", host)
+    html_response(200u16, "Tags · ${display_slug(m.slug)}", "${header}${content}", "")
+}
+
+priv fn render_raw_blob(m: RepoMatch, ref_name: str, rel_path: str, cfg: WebConfig) -> http.Response needs { std.sys.Fs } {
+    if rel_path.len() == 0u64 || std.text.contains(rel_path, "..") {
+        return not_found_page()
+    }
+    let st_opt: Option<git.object.Store> = try {
+        .Some(git.object.Store.open(m.repo)?)
+    } catch {
+        _ => .None
+    }
+    let .Some(store) = st_opt else { return not_found_page() }
+    let commit_opt: Option<git.object.Commit> = resolve_commit_value(m.repo, mut store, ref_name)
+    let .Some(commit) = commit_opt else { return not_found_page() }
+    let entry_opt: Option<git.object.TreeEntry> = try {
+        .Some(store.read_tree_path(commit.tree, rel_path)?)
+    } catch {
+        _ => .None
+    }
+    let .Some(entry) = entry_opt else { return not_found_page() }
+    if entry.is_dir() {
+        return error_page(400u16, "Is a directory", "Raw download requires a file path.")
+    }
+    let data: Vec<u8> = try {
+        store.read_blob(entry.oid)?
+    } catch {
+        _ => return not_found_page()
+    }
+    let lower_name: str = ascii_lower(rel_path)
+    let ct: str = if std.text.ends_with(lower_name, ".png") {
+        "image/png"
+    } else if std.text.ends_with(lower_name, ".jpg") || std.text.ends_with(lower_name, ".jpeg") {
+        "image/jpeg"
+    } else if std.text.ends_with(lower_name, ".gif") {
+        "image/gif"
+    } else if std.text.ends_with(lower_name, ".webp") {
+        "image/webp"
+    } else if has_nul(data.view_of()) {
+        "application/octet-stream"
+    } else {
+        "text/plain; charset=utf-8"
+    }
+    http.Response.bytes(200u16, data).with_content_type(ct).with_header("X-Content-Type-Options", "nosniff")
+}
+
+/// Resolves a ref/revision to a commit (peeling tags), returning `.None` on failure.
+priv fn resolve_commit_value(repo: git.Repo, mut store: git.object.Store, ref_name: str) -> Option<git.object.Commit> needs { std.sys.Fs } {
+    if resolve_commit_oid(repo, mut store, ref_name) is .Some(pair) {
+        return .Some(pair.1)
+    }
+    .None
+}
+
+/// Resolves a ref to `(commit_oid, commit)`, peeling tags.
+priv fn resolve_commit_oid(repo: git.Repo, mut store: git.object.Store, ref_name: str) -> Option<(git.Oid, git.object.Commit)> needs { std.sys.Fs } {
+    try {
+        let oid: git.Oid = git.rev.rev_parse(repo, mut store, ref_name)?
+        let pair: (git.Oid, git.object.Commit) = store.peel_to_commit(oid)?
+        .Some(pair)
+    } catch {
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Request dispatch and combined HTTP layer
+// ---------------------------------------------------------------------------------------------
+
+priv fn render_web(site: WebConfig, raw_path: str, query: str, host: str, method_is_post: bool) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let segs_opt: Option<Vec<str>> = url_segments(raw_path)
+    let .Some(segs) = segs_opt else {
+        return not_found_page()
+    }
+    if raw_path == "/assets/style.css" {
+        return http.Response.text(200u16, WEB_CSS.clone()).with_content_type("text/css; charset=utf-8")
+    }
+    if raw_path == "/favicon.ico" {
+        return http.Response.status(204u16)
+    }
+    if raw_path == "/api/health" {
+        return http.Response.json(200u16, RepoWebHealth { ok: true, service: "blit" })
+    }
+    if raw_path == "/api/v1/repos" {
+        let q: str = ascii_lower(query_param(query, "q"))
+        let origin: str = "http://${host}"
+        let summaries: Vec<RepoSummary> = collect_repo_summaries(site.git.project_root)
+        let items: Vec<RepoWebInfo> = []
+        for s in summaries {
+            if q.len() > 0u64 && !std.text.contains(ascii_lower(s.slug), q) {
+                continue
+            }
+            items.push(RepoWebInfo {
+                name: display_slug(s.slug),
+                full_name: display_slug(s.slug),
+                html_url: "${origin}${repo_base_href(s.slug)}",
+                clone_url: "${origin}/${slug_url_path(s.slug)}",
+                default_branch: s.default_branch.clone(),
+                description: s.description.clone(),
+            })
+        }
+        return http.Response.json(200u16, RepoWebSearch { ok: true, data: items })
+    }
+    if method_is_post {
+        return not_found_page()
+    }
+    if segs.len() == 0u64 {
+        return render_dashboard(site.git, query, host, false)
+    }
+    if segs.len() == 1u64 && segs[0] == "explore" {
+        return render_dashboard(site.git, query, host, true)
+    }
+    let located: Option<(u64, RepoMatch)> = locate_repo_in_segments(site.git, segs.view_of())
+    let .Some((consumed, m)) = located else {
+        return not_found_repo()
+    }
+    let rest: Vec<str> = []
+    for i in consumed..segs.len() {
+        rest.push(segs[i].clone())
+    }
+    if rest.len() == 0u64 {
+        let ref_name: str = default_ref_name(m.repo)
+        return render_source(m, ref_name, "", site, host)
+    }
+    if rest[0] == "src" {
+        if rest.len() == 1u64 {
+            let ref_name: str = default_ref_name(m.repo)
+            return render_source(m, ref_name, "", site, host)
+        }
+        let after: Vec<str> = []
+        for i in 1u64..rest.len() {
+            after.push(rest[i].clone())
+        }
+        let (ref_name, rel_path): (str, str) = split_ref_path(m.repo, after.view_of())
+        return render_source(m, ref_name, rel_path, site, host)
+    }
+    if rest[0] == "raw" && rest.len() >= 2u64 {
+        let after: Vec<str> = []
+        for i in 1u64..rest.len() {
+            after.push(rest[i].clone())
+        }
+        let (ref_name, rel_path): (str, str) = split_ref_path(m.repo, after.view_of())
+        return render_raw_blob(m, ref_name, rel_path, site)
+    }
+    if rest[0] == "commits" {
+        let ref_name: str = if rest.len() >= 2u64 { join_seg_range(rest.view_of(), 1u64, rest.len()) } else { default_ref_name(m.repo) }
+        let page: u64 = query_u64(query, "page", 1u64)
+        return render_commits(m, ref_name, page, host)
+    }
+    if rest[0] == "commit" && rest.len() == 2u64 {
+        return render_commit_detail(m, rest[1].clone(), host)
+    }
+    if rest[0] == "branches" && rest.len() == 1u64 {
+        return render_branches_page(m, host)
+    }
+    if rest[0] == "tags" && rest.len() == 1u64 {
+        return render_tags_page(m, host)
+    }
+    not_found_page()
+}
+
+/// Combined Blit web UI and Git smart HTTP `http.App` layer.
+pub layer WebApp(site: WebConfig): http.App needs { std.sys.Fs, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/*rest", 0u32)?
+        b.add(.Post, "/*rest", 1u32)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) {
+            return res
+        }
+        if gitserver.handle_smart_http(site.git, mut req) is .Some(res) {
+            return res
+        }
+        let raw_path: str = std.text.from_utf8_lossy(req.path())
+        let query: str = std.text.from_utf8_lossy(req.query())
+        let host: str = req.header("Host") ?? "localhost"
+        let is_post: bool = req.method() is .Post
+        return render_web(site, raw_path, query, host, is_post)
+    }
+}
+
+/// Binds and serves until SIGINT/SIGTERM.
+priv fn serve_web_loop(shown_host: str, bind_addr: u32, port: u16) -> u8 needs { http.App, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+    let listener: std.os.Fd = http.listen_on(bind_addr, port)?
+    defer std.sys.Net.close_quiet(move listener)
+    let actual_port: u16 = std.sys.Net.local_port(listener)?
+    std.sys.Stdio.write_out("Blit web interface listening on http://${shown_host}:${actual_port}/\n")?
+    let signals: std.sys.SignalWatcher = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    http.serve_on_signals(
+        listener,
+        signals,
+        http.ServeOptions { drain_ms: 2_000 },
+        |_ms: u64| -> http.TickAction { .Continue },
+    )?
+    0u8
+}
+
+/// Builds the `WebApp` layer configuration for `blit serve` args (defaults used elsewhere).
+pub fn web_layer_config(root_arg: Option<str>, read_only: bool, is_serve: bool) -> WebConfig {
+    let r: str = if is_serve { root_arg.clone() ?? "" } else { "" }
+    let cfg: WebConfig = WebConfig.new(r)
+    cfg.git.enable_receive_pack = if is_serve { !read_only } else { true }
+    cfg
+}
+
+/// `blit serve [--host ADDR] [--port PORT] [--root DIR] [--read-only]`
+pub fn cmd_serve(root_arg: str, host_arg: str, port_val: u64, read_only: bool) -> u8 needs { http.App, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Env } {
+    if port_val > 65_535u64 {
+        std.sys.Stdio.eprintln("Error: port must be between 0 and 65535")
+        return 1u8
+    }
+    let bind_addr: u32 = if host_arg == "localhost" {
+        http.LOOPBACK
+    } else {
+        let ip_opt: Option<std.sys.Ipv4Addr> = try {
+            .Some(std.sys.Ipv4Addr.parse(host_arg)?)
+        } catch {
+            _ => .None
+        }
+        if ip_opt is .None {
+            std.sys.Stdio.eprintln("Error: --host expects an IPv4 address or 'localhost' (got '${host_arg}')")
+            return 1u8
+        }
+        match ip_opt {
+            .Some(ip) => std.sys.Ipv4Addr.bits(ip),
+            .None => http.LOOPBACK,
+        }
+    }
+    let root: str = if root_arg.len() == 0u64 {
+        try {
+            std.sys.cwd()?
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("Error: cannot determine current directory for --root")
+                return 1u8
+            }
+        }
+    } else {
+        root_arg.clone()
+    }
+    let root_ok: bool = try {
+        let _resolved: str = std.sys.Fs.resolve(root)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !root_ok {
+        std.sys.Stdio.eprintln("Error: repository root directory does not exist: ${root}")
+        return 1u8
+    }
+    let shown_host: str = if bind_addr == http.ANY_ADDR { "0.0.0.0" } else { host_arg.clone() }
+    let code: u8 = try {
+        serve_web_loop(shown_host, bind_addr, port_val.to_u16())?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("Error: failed to start web server (check bind address, port, and permissions)")
+            1u8
+        },
+    }
+    code
+}

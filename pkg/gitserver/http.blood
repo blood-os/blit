@@ -223,48 +223,59 @@ pub layer App(root: Config): http.App needs { std.sys.Fs } {
         if http.unmatched_response(req) is .Some(res) {
             return res
         }
-        let raw_path: str = std.text.from_utf8_lossy(req.path())
-        let path: str = ""
-        std.enc.push_percent_decode_lossy(mut path, raw_path)
-        let query: [u8] = req.query()
-        let proto: Option<str> = req.header("Git-Protocol")
-        let repo_rel: str = ""
-        if std.text.ends_with(path, "/info/refs") {
-            repo_rel = path[0u64..path.len() - 10u64].clone()
-            while repo_rel.len() > 0u64 && repo_rel.byte(0u64) == '/' {
-                repo_rel = repo_rel[1u64..repo_rel.len()].clone()
-            }
-            let reply: Reply = serve_info_refs(root.clone(), repo_rel.clone(), query, proto)
-            return reply_to_http(move reply)
-        }
-        if std.text.ends_with(path, "/git-upload-pack") {
-            repo_rel = path[0u64..path.len() - 16u64].clone()
-            while repo_rel.len() > 0u64 && repo_rel.byte(0u64) == '/' {
-                repo_rel = repo_rel[1u64..repo_rel.len()].clone()
-            }
-            let ct: str = req.header("Content-Type") ?? ""
-            if !std.text.starts_with(ct, "application/x-${SERVICE_UPLOAD_PACK}-request") {
-                let bad: Reply = reply_text(415u16, "text/plain", "Unsupported Media Type: expected application/x-git-upload-pack-request")
-                return reply_to_http(move bad)
-            }
-            let reply: Reply = serve_rpc(root.clone(), repo_rel.clone(), SERVICE_UPLOAD_PACK, req.body_bytes(), proto)
-            return reply_to_http(move reply)
-        }
-        if std.text.ends_with(path, "/git-receive-pack") {
-            repo_rel = path[0u64..path.len() - 17u64].clone()
-            while repo_rel.len() > 0u64 && repo_rel.byte(0u64) == '/' {
-                repo_rel = repo_rel[1u64..repo_rel.len()].clone()
-            }
-            let ct: str = req.header("Content-Type") ?? ""
-            if !std.text.starts_with(ct, "application/x-${SERVICE_RECEIVE_PACK}-request") {
-                let bad: Reply = reply_text(415u16, "text/plain", "Unsupported Media Type: expected application/x-git-receive-pack-request")
-                return reply_to_http(move bad)
-            }
-            let reply: Reply = serve_rpc(root.clone(), repo_rel.clone(), SERVICE_RECEIVE_PACK, req.body_bytes(), proto)
-            return reply_to_http(move reply)
+        if handle_smart_http(root.clone(), mut req) is .Some(res) {
+            return res
         }
         http.Response.status(404u16)
     }
+}
+
+/// Answers a Git smart HTTP endpoint under `cfg.project_root`, returning `.None` for non-Git
+/// paths so a combined web interface and Git server can share one HTTP origin. Paths with
+/// matching Git suffixes but the wrong HTTP method also return `.None` (`404` from `gitserver.App`,
+/// left to the web routes from a combined app).
+pub fn handle_smart_http(cfg: Config, mut req: http.Request) -> Option<http.Response> needs { std.sys.Fs } {
+    let raw_path: str = std.text.from_utf8_lossy(req.path())
+    let path: str = ""
+    std.enc.push_percent_decode_lossy(mut path, raw_path)
+    let query: [u8] = req.query()
+    let proto: Option<str> = req.header("Git-Protocol")
+    let repo_rel: str = ""
+    if std.text.ends_with(path, "/info/refs") && req.method() is .Get {
+        repo_rel = path[0u64..path.len() - 10u64].clone()
+        while repo_rel.len() > 0u64 && repo_rel.byte(0u64) == '/' {
+            repo_rel = repo_rel[1u64..repo_rel.len()].clone()
+        }
+        let reply: Reply = serve_info_refs(cfg, repo_rel, query, proto)
+        return .Some(reply_to_http(move reply))
+    }
+    if std.text.ends_with(path, "/git-upload-pack") && req.method() is .Post {
+        repo_rel = path[0u64..path.len() - 16u64].clone()
+        while repo_rel.len() > 0u64 && repo_rel.byte(0u64) == '/' {
+            repo_rel = repo_rel[1u64..repo_rel.len()].clone()
+        }
+        let ct: str = req.header("Content-Type") ?? ""
+        if !std.text.starts_with(ct, "application/x-${SERVICE_UPLOAD_PACK}-request") {
+            let bad: Reply = reply_text(415u16, "text/plain", "Unsupported Media Type: expected application/x-git-upload-pack-request")
+            return .Some(reply_to_http(move bad))
+        }
+        let reply: Reply = serve_rpc(cfg, repo_rel, SERVICE_UPLOAD_PACK, req.body_bytes(), proto)
+        return .Some(reply_to_http(move reply))
+    }
+    if std.text.ends_with(path, "/git-receive-pack") && req.method() is .Post {
+        repo_rel = path[0u64..path.len() - 17u64].clone()
+        while repo_rel.len() > 0u64 && repo_rel.byte(0u64) == '/' {
+            repo_rel = repo_rel[1u64..repo_rel.len()].clone()
+        }
+        let ct: str = req.header("Content-Type") ?? ""
+        if !std.text.starts_with(ct, "application/x-${SERVICE_RECEIVE_PACK}-request") {
+            let bad: Reply = reply_text(415u16, "text/plain", "Unsupported Media Type: expected application/x-git-receive-pack-request")
+            return .Some(reply_to_http(move bad))
+        }
+        let reply: Reply = serve_rpc(cfg, repo_rel, SERVICE_RECEIVE_PACK, req.body_bytes(), proto)
+        return .Some(reply_to_http(move reply))
+    }
+    .None
 }
 
 /// Converts an internal [[Reply]] into an `http.Response`, applying headers and content type.
