@@ -1,0 +1,27 @@
+/// `blit`: a Git-compatible version control system with a `jj`-style CLI. The reusable Git core
+/// (`git`: objects, refs, packs, trees, wire protocol) and smart-HTTP client (`git.transport`)
+/// live in Blood's `pkg/git`; this package keeps the Blit CLI and the `gitserver` HTTP frontend.
+Package {
+    name: "blit"
+    src: "src"
+    entry: "blit.main"
+    caps: [.Env, .Fs, .Net, .Process, .Stdio, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "git", source: .Git { url: "https://github.com/blood-os/blood.git", branch: "staging", path: "pkg/git" }, caps: [.Env, .Fs], allow_ffi: true }
+        Dep { name: "git.config", source: .Git { url: "https://github.com/blood-os/blood.git", branch: "staging", path: "pkg/git/config" }, caps: [] }
+        Dep { name: "git.transport", source: .Git { url: "https://github.com/blood-os/blood.git", branch: "staging", path: "pkg/git/transport" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Git { url: "https://github.com/blood-os/blood.git", branch: "staging", path: "pkg/http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "walk", source: .Git { url: "https://github.com/blood-os/blood.git", branch: "staging", path: "pkg/walk" }, caps: [.Env, .Fs], allow_ffi: true }
+        Dep { name: "tls", source: .Git { url: "https://github.com/blood-os/blood.git", branch: "staging", path: "pkg/tls" }, caps: [.Fs] }
+        Dep { name: "gitserver", source: .Path { path: "pkg/gitserver" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+    ]
+    grants: [
+        Grant { via: ["git", "diff"], source: .Git { url: "https://github.com/blood-os/blood.git", path: "pkg/diff" }, allow_ffi: true, allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"] }
+
+        Grant { via: ["http", "schedule"], source: .Git { url: "https://github.com/blood-os/blood.git", path: "pkg/schedule" }, caps: [.Clock] }
+
+        Grant { via: ["http", "tls.io"], source: .Git { url: "https://github.com/blood-os/blood.git", path: "pkg/tls/io" }, caps: [.Fs, .Net] }
+    ]
+    test_caps: [.Env, .Fs, .Net, .Process, .Stdio, .Clock, .Random, .Scheduler]
+    ffi: Ffi { symbols: [] }
+}

@@ -1,0 +1,229 @@
+/// Live loopback HTTP integration tests: a real `http` server running `gitserver.App` in a
+/// background task, exercised by `gitlib`'s smart-HTTP client and the real `git` CLI.
+namespace gitserver
+
+/// Creates a bare repository at `<root>/<name>.git` with one commit on `main` using the real
+/// `git` binary and isolated config.
+priv fn live_git(argv: Vec<str>) -> std.sys.Output needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let full: Vec<str> = ["git", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"]
+    for a in argv[1..argv.len()] {
+        full.push(a.clone())
+    }
+    let cmd: std.sys.Command = std.sys.argv_command(full)
+    cmd.env = .Some([
+        "PATH=/usr/local/bin:/usr/bin:/bin", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=t@e", "GIT_COMMITTER_NAME=Test",
+        "GIT_COMMITTER_EMAIL=t@e", "GIT_TERMINAL_PROMPT=0",
+    ])
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+    if out.status is .Code(c) {
+        if c != 0u8 {
+            fail std.sys.io(std.sys.IoKind.Invalid, out.stderr.clone())
+        }
+    }
+    out
+}
+
+priv fn live_make_repo(root: str, name: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let bare: str = std.path.join(root.clone(), "${name}.git")
+    std.sys.Fs.make_dir_all(bare.clone())?
+    let _ = live_git(["git", "init", "-q", "--bare", "-b", "main", bare.clone()])?
+    let work: str = std.path.join(root.clone(), "${name}-work")
+    std.sys.Fs.make_dir_all(work.clone())?
+    let _ = live_git(["git", "init", "-q", "-b", "main", work.clone()])?
+    std.sys.Fs.write_atomic(std.path.join(work.clone(), "README.md"), std.bytes.of_str("# live demo\n").view_of())?
+    let _ = live_git(["git", "-C", work.clone(), "add", "."])?
+    let _ = live_git(["git", "-C", work.clone(), "commit", "-qm", "initial"])?
+    let _ = live_git(["git", "-C", work.clone(), "push", "-q", bare.clone(), "main:main"])?
+    let _ = live_git(["git", "-C", bare.clone(), "config", "uploadpack.allowFilter", "true"])?
+    let _ = live_git(["git", "-C", bare.clone(), "config", "http.receivepack", "true"])?
+    bare
+}
+
+/// Runs the live client checks against a server on `url`, returning true when everything
+/// (gitlib list, gitlib fetch, real `git clone`) succeeded.
+priv fn live_check(url: str, root: str) -> bool needs {
+    http.Client, std.sys.Fs, std.sys.Env, std.sys.Process,
+} fails { git.Error, git.transport.Error, std.sys.IoError, std.Malformed } {
+    // 1. gitlib client lists refs over the live server.
+    let refs: Vec<git.protocol.RemoteRef> = git.transport.list_remote_refs(url.clone())?
+    assert refs.len() >= 2u64
+    let found_main: bool = for r in refs {
+        if r.name == "refs/heads/main" { break true }
+    } else { false }
+    assert found_main
+    // 2. gitlib client fetches a pack.
+    let .Some(main_ref) = git.protocol.find_remote_ref(refs.view_of(), "refs/heads/main") else {
+        return false
+    }
+    let head_oid: git.Oid = main_ref.oid.clone()
+    let wants: Vec<git.Oid> = [head_oid]
+    let fetched: git.transport.HttpFetchResult = git.transport.fetch_objects(url.clone(), wants.view_of(), [], "")?
+    assert fetched.reply.has_pack
+    // The live repo has one commit, one root tree, and one README blob.
+    let objs: Vec<git.pack.ResolvedObject> = git.pack.resolve_pack(.Sha1, fetched.reply.pack.view_of())?
+    assert objs.len() >= 3u64
+    // 3. Real git clone from the live server.
+    let clone_dir: str = std.path.join(root.clone(), "git-clone")
+    let _ = live_git(["git", "clone", "-q", url.clone(), clone_dir.clone()])?
+    assert std.sys.Fs.exists(std.path.join(clone_dir.clone(), "README.md"))?
+    let readme: str = std.sys.Fs.read_text(std.path.join(clone_dir.clone(), "README.md"))?
+    assert readme == "# live demo\n"
+    true
+}
+
+test "live HTTP server serves gitlib client and real git clone" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    }
+    {
+        let tmp = std.r#test.TempDir.with_prefix("gitserver_live")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = std.r#test.TempDir.path(tmp)
+        let _bare: str = live_make_repo(root.clone(), "demo")?
+        let ok: bool = scope {
+            let cfg: Config = Config.new(root.clone())
+            let listener: std.os.Fd = http.listen(0u16)?
+            let port: u16 = try {
+                std.sys.Net.local_port(listener)?
+            } catch {
+                e => {
+                    std.sys.Net.close_quiet(move listener)
+                    fail e
+                },
+            }
+            let stopping: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+            let server_done: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+            let srv_cfg: Config = cfg.clone()
+            let srv_task = fork {
+                provide { App(srv_cfg.clone()) } {
+                    let _ = try {
+                        http.serve_on(listener, http.ServeOptions { tick_ms: .Some(2), drain_ms: 50 }, |_ms: u64| -> http.TickAction {
+                            if std.sync.Atomic.load(stopping, std.sync.Ordering.Acquire) {
+                                http.TickAction.Stop
+                            } else {
+                                http.TickAction.Continue
+                            }
+                        })?
+                        true
+                    } catch {
+                        _ => false
+                    }
+                }
+                std.sync.Atomic.store(server_done, true, std.sync.Ordering.Release)
+            }
+            let url: str = "http://127.0.0.1:${port}/demo.git"
+            let checked: bool = try {
+                live_check(url.clone(), root.clone())?
+            } catch {
+                _ => {
+                    std.sys.Stdio.eprintln("live_check failed")
+                    false
+                },
+            }
+            // Stop the server and join.
+            std.sync.Atomic.store(stopping, true, std.sync.Ordering.Release)
+            srv_task.join_ok()
+            let done_now: bool = std.sync.Atomic.load(server_done, std.sync.Ordering.Acquire)
+            std.sys.Net.close_quiet(move listener)
+            checked && done_now
+        }
+        assert ok
+    }
+}
+
+/// Creates a new commit in `work` and returns its hex OID.
+priv fn live_new_commit(work: str, name: str, content: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(std.path.join(work.clone(), name), std.bytes.of_str(content).view_of())?
+    let _ = live_git(["git", "-C", work.clone(), "add", "."])?
+    let _ = live_git(["git", "-C", work.clone(), "commit", "-qm", "commit ${name}"])?
+    let out: std.sys.Output = live_git(["git", "-C", work.clone(), "rev-parse", "HEAD"])?
+    out.stdout.trim().clone()
+}
+
+/// Drives a real `git push` and a `git.transport.push_objects` against `url`, verifying both update the
+/// bare repository's `main`.
+priv fn live_push_check(url: str, bare: str, work: str) -> bool needs {
+    http.Client, std.sys.Fs, std.sys.Env, std.sys.Process,
+} fails { git.Error, git.transport.Error, std.sys.IoError, std.Malformed } {
+    // 1. Real git push into the live server.
+    let new1: str = live_new_commit(work.clone(), "second.txt", "second\n")?
+    let _ = live_git(["git", "-C", work.clone(), "push", "-q", url.clone(), "main:main"])?
+    let remote_oid: str = live_git(["git", "-C", bare.clone(), "rev-parse", "refs/heads/main"])?.stdout.trim().clone()
+    assert remote_oid == new1
+    // 2. gitlib push_objects sends the next commit.
+    let new2: str = live_new_commit(work.clone(), "third.txt", "third\n")?
+    let new2_oid: git.Oid = git.Oid.parse(new2.clone())?
+    let old1_oid: git.Oid = git.Oid.parse(new1.clone())?
+    let repo_read: git.Repo = git.open(work.clone())?
+    let new2_wants: Vec<git.Oid> = [new2_oid]
+    let old1_haves: Vec<git.Oid> = [old1_oid]
+    let objs: Vec<git.pack.PackInput> = git.protocol.collect_objects_for_fetch(repo_read.clone(), .Sha1, new2_wants.view_of(), old1_haves.view_of(), false)
+    let (pack, _idx, _count): (Vec<u8>, Vec<u8>, u32) = git.pack.encode_pack_with_index(.Sha1, objs.view_of())
+    let cmds: Vec<git.protocol.PushCommand> = [git.protocol.PushCommand { old_oid: old1_oid, new_oid: new2_oid, name: "refs/heads/main" }]
+    git.transport.push_objects(url.clone(), cmds.view_of(), pack.view_of(), "")?
+    let remote_oid2: str = live_git(["git", "-C", bare.clone(), "rev-parse", "refs/heads/main"])?.stdout.trim().clone()
+    assert remote_oid2 == new2
+    true
+}
+
+test "live HTTP server accepts a push from the real git CLI and gitlib" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    }
+    {
+        let tmp = std.r#test.TempDir.with_prefix("gitserver_live_push")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = std.r#test.TempDir.path(tmp)
+        let bare: str = live_make_repo(root.clone(), "demo")?
+        let work: str = std.path.join(root.clone(), "demo-work")
+        let ok: bool = scope {
+            let cfg: Config = Config.new(root.clone())
+            let listener: std.os.Fd = http.listen(0u16)?
+            let port: u16 = try {
+                std.sys.Net.local_port(listener)?
+            } catch {
+                e => {
+                    std.sys.Net.close_quiet(move listener)
+                    fail e
+                },
+            }
+            let stopping: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+            let srv_cfg: Config = cfg.clone()
+            let srv_task = fork {
+                provide { App(srv_cfg.clone()) } {
+                    let _ = try {
+                        http.serve_on(listener, http.ServeOptions { tick_ms: .Some(2), drain_ms: 50 }, |_ms: u64| -> http.TickAction {
+                            if std.sync.Atomic.load(stopping, std.sync.Ordering.Acquire) {
+                                http.TickAction.Stop
+                            } else {
+                                http.TickAction.Continue
+                            }
+                        })?
+                        true
+                    } catch {
+                        _ => false
+                    }
+                }
+            }
+            let url: str = "http://127.0.0.1:${port}/demo.git"
+            let checked: bool = try {
+                live_push_check(url.clone(), bare.clone(), work.clone())?
+            } catch {
+                _ => {
+                    std.sys.Stdio.eprintln("live_push_check failed")
+                    false
+                },
+            }
+            std.sync.Atomic.store(stopping, true, std.sync.Ordering.Release)
+            srv_task.join_ok()
+            std.sys.Net.close_quiet(move listener)
+            checked
+        }
+        assert ok
+    }
+}

@@ -1,0 +1,1915 @@
+/// Blit command implementations: `init`, `status`, `log`, `show`, `diff`, `new`, `describe`,
+/// `commit`, `edit`, `abandon`, `bookmark`, `git clone/init/fetch/push/remote`, `root`, `version`,
+/// `op log`, `undo`.
+namespace blit
+
+/// Release triple.
+pub const VERSION_TRIPLE: str = "0.1.0"
+/// Version line.
+pub const VERSION: str = "blit ${VERSION_TRIPLE}"
+
+/// Internal failure with a message; reported on stderr with exit code 1.
+pub struct Failure {
+    pub message: str
+}
+
+/// Writes `line` followed by a newline to stdout; ignores output errors.
+pub fn print_line(line: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_out("${line}\n")?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+/// Opens the repository containing the current directory (`git.discover`).
+fn open_current_repo() -> git.Repo needs { std.sys.Fs, std.sys.FsSys } fails { std.sys.IoError } {
+    let cwd: str = std.sys.cwd()?
+    try {
+        git.discover(cwd)?
+    } catch {
+        _ => fail std.sys.io(.NotFound, "not a Blit/Git repository (run 'blit init' or 'blit git clone')")
+    }
+}
+
+/// A commit plus its parsed metadata.
+pub struct CommitInfo {
+    pub oid: git.Oid
+    pub tree: git.Oid
+    pub parents: Vec<git.Oid>
+    pub author: git.object.Signature
+    pub message: str
+    pub summary: str
+    pub change_id: str
+    pub description: str
+}
+
+/// Raw commit object read as text, to extract `change-id` and `description` headers.
+pub fn read_commit_info(store: git.object.Store, oid: git.Oid) -> Option<CommitInfo> needs { std.sys.Fs } {
+    let st: git.object.Store = store.clone()
+    let obj: Option<git.object.Object> = try {
+        .Some(st.read(oid)?)
+    } catch {
+        _ => .None
+    }
+    let .Some(raw_obj) = obj else { return .None }
+    let commit: git.object.Commit = try {
+        git.object.parse_commit(st.format, raw_obj.data.view_of())?
+    } catch {
+        _ => return .None
+    }
+    let text: str = std.text.from_utf8_lossy(raw_obj.data.view_of())
+    let body_start: u64 = std.bytes.find_byte(text, 0u64, text.len(), '\n')
+    let _ = body_start
+    let change_id: str = header_value(text.clone(), "change-id")
+    let description: str = header_value(text.clone(), "description")
+    let effective_change: str = if change_id.len() > 0u64 {
+        change_id.clone()
+    } else {
+        synthetic_change_id(oid)
+    }
+    let summary: str = if commit.summary.len() > 0u64 {
+        commit.summary.clone()
+    } else if description.len() > 0u64 {
+        description.clone()
+    } else {
+        "(no description set)"
+    }
+    .Some(CommitInfo {
+        oid, tree: commit.tree, parents: commit.parents.clone(), author: commit.author,
+        message: commit.message.clone(), summary, change_id: effective_change,
+        description,
+    })
+}
+
+/// Value of a commit header line (`name: value` or `name value`) before the blank separator, or "".
+pub fn header_value(text: str, name: str) -> str {
+    for line in text.split("\n") {
+        if line.len() == 0u64 {
+            break
+        }
+        if std.text.starts_with(line, "${name} ") {
+            return line[name.len() + 1u64..line.len()].clone()
+        }
+    }
+    ""
+}
+
+/// Finds `commit`'s change ID (stored in the `change-id` commit header or synthesized).
+pub fn change_id_of(store: git.object.Store, oid: git.Oid) -> str needs { std.sys.Fs } {
+    match (read_commit_info(store, oid)) {
+        .Some(info) => info.change_id,
+        .None => synthetic_change_id(oid),
+    }
+}
+
+/// The tree OID of a commit, or `.None` for a non-commit/missing object.
+pub fn commit_tree(store: git.object.Store, oid: git.Oid) -> Option<git.Oid> needs { std.sys.Fs } {
+    let st: git.object.Store = store.clone()
+    let tree_opt: Option<git.Oid> = try {
+        let c: git.object.Commit = st.read_commit(oid)?
+        .Some(c.tree)
+    } catch {
+        _ => .None,
+    }
+    tree_opt
+}
+
+/// Empty-tree OID for `fmt`.
+pub fn empty_tree_oid(objects_dir: str, fmt: git.ObjectFormat) -> git.Oid needs { std.sys.Fs } {
+    let entries: Vec<git.object.TreeEntry> = []
+    try {
+        git.object.write_tree(objects_dir, fmt, entries.view_of())?
+    } catch {
+        _ => git.Oid.zero(fmt)
+    }
+}
+
+/// Writes a commit with Blit headers (`change-id`, optional `description`), returning its OID.
+pub fn write_blit_commit(
+    objects_dir: str, fmt: git.ObjectFormat, tree: git.Oid, parents: [git.Oid],
+    author: git.object.Signature, committer: git.object.Signature,
+    change_id: str, description: str, message: str,
+) -> git.Oid needs { std.sys.Fs } fails { std.sys.IoError } {
+    let headers: Vec<str> = []
+    if change_id.len() > 0u64 {
+        headers.push("change-id ${change_id}")
+    }
+    if description.len() > 0u64 {
+        headers.push("description ${description}")
+    }
+    git.object.write_commit(objects_dir, fmt, tree, parents, author, committer, headers.view_of(), message)?
+}
+
+/// Rebuilds the working-copy commit (`@`) from the current working directory. Keeps the same
+/// change ID, updates its parent to the current parent commit, and updates the state file.
+/// Returns the new working-copy commit OID.
+pub fn snapshot_worktree_commit(repo: git.Repo, state: State, store: git.object.Store) -> State needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let fmt: git.ObjectFormat = store.format
+    let tree: git.Oid = try {
+        snapshot_worktree(repo.clone())?
+    } catch {
+        _ => return state.clone()
+    }
+    let parents: Vec<git.Oid> = if state.parent_commit.len() > 0u64 {
+        match (git.Oid.try_from_hex(state.parent_commit.clone())) {
+            .Some(p) => [p],
+            .None => [],
+        }
+    } else {
+        []
+    }
+    let sig: git.object.Signature = signature(repo.clone())
+    let change_id: str = if state.working_copy_change_id.len() > 0u64 {
+        state.working_copy_change_id.clone()
+    } else {
+        new_change_id()
+    }
+    // Preserve the working copy's description across snapshots; if state has none, inherit it
+    // from the existing working-copy commit (e.g. after `edit`).
+    let desc: str = if state.description.len() > 0u64 {
+        state.description.clone()
+    } else {
+        match (read_commit_info(store.clone(), store_placeholder_oid(fmt))) {
+            .Some(_) => "",
+            .None => "",
+        }
+    }
+    let new_oid: git.Oid = try {
+        write_blit_commit(
+            repo.objects_dir(), fmt, tree, parents.view_of(), sig.clone(), sig.clone(),
+            change_id.clone(), desc.clone(), desc.clone(),
+        )?
+    } catch {
+        _ => return state.clone()
+    }
+    let next: State = State {
+        working_copy_commit: new_oid.to_hex(),
+        working_copy_change_id: change_id.clone(),
+        parent_commit: state.parent_commit.clone(),
+        parent_change_id: state.parent_change_id.clone(),
+        operation_count: state.operation_count,
+        bookmark: state.bookmark.clone(),
+        description: desc.clone(),
+    }
+    let _ = try {
+        write_state(repo.clone(), next.clone())?
+        true
+    } catch {
+        _ => false
+    }
+    next
+}
+
+priv fn store_placeholder_oid(fmt: git.ObjectFormat) -> git.Oid {
+    git.Oid.zero(fmt)
+}
+
+/// Reads the working-copy commit OID from state (after snapshotting).
+pub fn wc_oid(state: State) -> Option<git.Oid> {
+    git.Oid.try_from_hex(state.working_copy_commit.clone())
+}
+
+/// Resolves a revision string (OID prefix, change ID prefix, bookmark, `@`, `@-`, `root()`) to a
+/// commit OID.
+pub fn resolve_rev(repo: git.Repo, store: git.object.Store, state: State, rev: str) -> Option<git.Oid> needs { std.sys.Fs } {
+    if rev == "@" {
+        return wc_oid(state.clone())
+    }
+    if rev == "@-" {
+        if state.parent_commit.len() == 0u64 {
+            return .None
+        }
+        return git.Oid.try_from_hex(state.parent_commit.clone())
+    }
+    if rev == "root()" {
+        // Walk parents from working copy to the root commit.
+        let cur: Option<git.Oid> = wc_oid(state.clone())
+        let last: Option<git.Oid> = .None
+        let steps: u64 = 0u64
+        while cur is .Some(c) && steps < 100_000u64 {
+            let info: Option<CommitInfo> = read_commit_info(store.clone(), c)
+            if info is .None {
+                break
+            }
+            let ci: CommitInfo = match (info) {
+                .Some(v) => v,
+                .None => break,
+            }
+            last = .Some(ci.oid)
+            if ci.parents.len() == 0u64 {
+                break
+            }
+            cur = .Some(ci.parents[0])
+            steps += 1u64
+        }
+        return last
+    }
+    // Bookmark (branch) name.
+    if resolve_optional(repo.clone(), git.refs.branch_ref(rev)) is .Some(oid) {
+        return .Some(oid)
+    }
+    // Full or prefix OID.
+    if git.Oid.try_from_hex(rev) is .Some(oid) {
+        if store.exists(oid) {
+            return .Some(oid)
+        }
+    }
+    // OID prefix or change ID prefix across reachable commits.
+    let candidates: Vec<git.Oid> = reachable_commits(store.clone(), state.clone())
+    for c in candidates {
+        let hex: str = c.to_hex()
+        if std.text.starts_with(hex, rev) {
+            return .Some(c)
+        }
+        let cid: str = change_id_of(store.clone(), c)
+        if std.text.starts_with(cid, rev) {
+            return .Some(c)
+        }
+    }
+    .None
+}
+
+priv fn signature_placeholder() -> git.object.Signature {
+    git.object.Signature { name: "", email: "", timestamp: 0i64, tz_offset_min: 0i32 }
+}
+
+/// All commits reachable from the working copy (following parents), newest first.
+pub fn reachable_commits(store: git.object.Store, state: State) -> Vec<git.Oid> needs { std.sys.Fs } {
+    let out: Vec<git.Oid> = []
+    let seen: Set<git.Oid> = Set.new()
+    let queue: Vec<git.Oid> = []
+    if wc_oid(state.clone()) is .Some(w) {
+        queue.push(w)
+    }
+    if state.parent_commit.len() > 0u64 {
+        if git.Oid.try_from_hex(state.parent_commit.clone()) is .Some(p) {
+            if !queue.contains(p) {
+                queue.push(p)
+            }
+        }
+    }
+    let idx: u64 = 0u64
+    while idx < queue.len() {
+        let cur: git.Oid = queue[idx]
+        idx += 1u64
+        if !seen.insert(cur) {
+            continue
+        }
+        out.push(cur)
+        if read_commit_info(store.clone(), cur) is .Some(info) {
+            for p in info.parents {
+                if !seen.contains(p) {
+                    queue.push(p)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Short change ID (first 8 reverse-hex chars, like jj's default).
+pub fn short_change_id(change_id: str) -> str {
+    if change_id.len() > 8u64 {
+        change_id[0u64..8u64].clone()
+    } else {
+        change_id.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------------------------
+
+/// `blit init [--sha256] [path]`
+pub fn cmd_init(sha256: bool, path: str) -> u8 needs { std.sys.FsSys, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env } {
+    let target: str = if path.len() == 0u64 {
+        try {
+            std.sys.cwd()?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("blit: cannot determine current directory: ${kind}")
+                return 1u8
+            },
+        }
+    } else {
+        path.clone()
+    }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let git_dir: str = std.path.join_in(flavor, target.clone(), ".git")
+    let exists: bool = try {
+        std.sys.Fs.exists(std.path.join_in(flavor, git_dir.clone(), "HEAD"))?
+    } catch {
+        _ => false
+    }
+    if exists {
+        std.sys.Stdio.eprintln("blit: a repository already exists at ${target}")
+        return 1u8
+    }
+    let fmt: git.ObjectFormat = if sha256 { .Sha256 } else { .Sha1 }
+    let repo: git.Repo = try {
+        git.init(target.clone(), fmt)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("blit: init failed: ${kind}")
+            return 1u8
+        },
+        _ => {
+            std.sys.Stdio.eprintln("blit: init failed")
+            return 1u8
+        },
+    }
+    // Write initial empty working-copy commit so `status`/`log` work immediately.
+    let store: git.object.Store = try {
+        git.object.Store.open(repo.clone())?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("blit: failed to open freshly initialized repository")
+            return 1u8
+        },
+    }
+    let empty_tree: git.Oid = empty_tree_oid(repo.objects_dir(), store.format)
+    let sig: git.object.Signature = signature(repo.clone())
+    let change_id: str = new_change_id()
+    let initial_oid: git.Oid = try {
+        write_blit_commit(
+            repo.objects_dir(), store.format, empty_tree, [], sig.clone(), sig.clone(),
+            change_id.clone(), "", "",
+        )?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("blit: init failed")
+            return 1u8
+        },
+    }
+    let state: State = State {
+        working_copy_commit: initial_oid.to_hex(),
+        working_copy_change_id: change_id.clone(),
+        parent_commit: "", parent_change_id: "", operation_count: 0u64, bookmark: "",
+    }
+    let _ = try {
+        write_state(repo.clone(), state.clone())?
+        true
+    } catch {
+        _ => false
+    }
+    let _ = try {
+        git.refs.write_ref(repo.clone(), REF_WC, initial_oid)?
+        true
+    } catch {
+        _ => false
+    }
+    let _ = append_op(repo.clone(), "init", "initialize repo", "", initial_oid.to_hex())
+    let fmt_name: str = if sha256 { "sha256" } else { "sha1" }
+    print_line("Initialized Blit repository at ${target} (${fmt_name})")
+    0u8
+}
+
+/// `blit status`
+pub fn cmd_status() -> u8 needs { std.sys.FsSys, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let repo: git.Repo = try {
+        open_current_repo()?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("Error: ${e}")
+            return 1u8
+        },
+    }
+    let store: git.object.Store = try {
+        git.object.Store.open(repo.clone())?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("Error: cannot open object store")
+            return 1u8
+        },
+    }
+    let state: State = read_state(repo.clone())
+    let before: str = state.working_copy_commit.clone()
+    let snapped: State = snapshot_worktree_commit(repo.clone(), state.clone(), store.clone())
+    let wc: git.Oid = wc_oid(snapped.clone()) ?? store_placeholder_oid(store.format)
+    let wc_info: Option<CommitInfo> = read_commit_info(store.clone(), wc)
+    let change_id: str = match (wc_info) {
+        .Some(i) => i.change_id.clone(),
+        .None => snapped.working_copy_change_id.clone(),
+    }
+    let parent_oid: Option<git.Oid> = if snapped.parent_commit.len() > 0u64 {
+        git.Oid.try_from_hex(snapped.parent_commit.clone())
+    } else {
+        .None
+    }
+    let parent_tree: Option<git.Oid> = if parent_oid is .Some(p) {
+        commit_tree(store.clone(), p)
+    } else {
+        .None
+    }
+    let wc_tree: Option<git.Oid> = match (read_commit_info(store.clone(), wc)) {
+        .Some(i) => .Some(i.tree),
+        .None => .None,
+    }
+    let changes: Vec<(str, str)> = diff_tree_summary(store.clone(), parent_tree.clone(), wc_tree)
+    let out: str = ""
+    out.push("Working copy (@) commit: ${wc.to_hex()}\n")
+    out.push("Change ID: ${change_id}\n")
+    if wc_oid(state.clone()) is .Some(old_wc) && old_wc != wc {
+        out.push("Working copy was updated: ${old_wc.to_hex()} -> ${wc.to_hex()}\n")
+    }
+    if parent_oid is .Some(p) {
+        out.push("Parent commit: ${p.to_hex()}\n")
+    } else {
+        out.push("Parent commit: (none)\n")
+    }
+    if changes.len() == 0u64 {
+        out.push("The working copy has no changes.\n")
+    } else {
+        out.push("Changes in working copy:\n")
+        for (p, k) in changes {
+            out.push("  ${k} ${p}\n")
+        }
+    }
+    let _ = before
+    let _ = try {
+        std.sys.Stdio.write_out(out)?
+        true
+    } catch {
+        _ => false
+    }
+    0u8
+}
+
+/// `blit log [--limit N]`
+pub fn cmd_log(limit: u64) -> u8 needs { std.sys.FsSys, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let repo: git.Repo = try {
+        open_current_repo()?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("Error: ${e}")
+            return 1u8
+        },
+    }
+    let store: git.object.Store = try {
+        git.object.Store.open(repo.clone())?
+    } catch {
+        _ => return 1u8
+    }
+    let state: State = read_state(repo.clone())
+    let snapped: State = snapshot_worktree_commit(repo.clone(), state.clone(), store.clone())
+    let commits: Vec<git.Oid> = reachable_commits(store.clone(), snapped.clone())
+    let wc: Option<git.Oid> = wc_oid(snapped.clone())
+    let mut_count: u64 = 0u64
+    for c in commits {
+        if limit > 0u64 && mut_count >= limit {
+            break
+        }
+        mut_count += 1u64
+        let info: Option<CommitInfo> = read_commit_info(store.clone(), c)
+        let is_wc: bool = wc is .Some(w) && w == c
+        let marker: str = if is_wc { "@" } else { " " }
+        match (info) {
+            .Some(ci) => {
+                let _ = try {
+                    std.sys.Stdio.write_out("${marker} ${ci.change_id} ${c.short_hex(8u64)} ${ci.summary}\n")?
+                    true
+                } catch {
+                    _ => false
+                }
+            },
+            .None => (),
+        }
+    }
+    0u8
+}
+
+/// `blit show [rev]`
+pub fn cmd_show(rev: str) -> u8 needs { std.sys.FsSys, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let repo: git.Repo = try {
+        open_current_repo()?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("Error: ${e}")
+            return 1u8
+        },
+    }
+    let store: git.object.Store = try {
+        git.object.Store.open(repo.clone())?
+    } catch {
+        _ => return 1u8
+    }
+    let state: State = snapshot_worktree_commit(repo.clone(), read_state(repo.clone()), store.clone())
+    let target: str = if rev.len() == 0u64 { "@" } else { rev.clone() }
+    let oid: Option<git.Oid> = resolve_rev(repo.clone(), store.clone(), state.clone(), target.clone())
+    let .Some(oid) = oid else {
+        std.sys.Stdio.eprintln("Error: revision not found: ${target}")
+        return 1u8
+    }
+    let info_opt: Option<CommitInfo> = read_commit_info(store.clone(), oid)
+    let .Some(info) = info_opt else {
+        std.sys.Stdio.eprintln("Error: not a commit: ${target}")
+        return 1u8
+    }
+    let out: str = ""
+    out.push("Commit ID: ${info.oid.to_hex()}\n")
+    out.push("Change ID: ${info.change_id}\n")
+    if info.parents.len() > 0u64 {
+        out.push("Parents: ${info.parents[0].to_hex()}\n")
+    } else {
+        out.push("Parent: (none)\n")
+    }
+    out.push("Author: ${info.author.name} <${info.author.email}>\n")
+    out.push("Date: ${info.author.timestamp}\n")
+    out.push("\n")
+    if info.description.len() > 0u64 {
+        out.push("${info.description}\n")
+    } else if info.message.len() > 0u64 {
+        out.push("${info.message}")
+    } else {
+        out.push("(no description set)\n")
+    }
+    out.push("\n")
+    let parent_tree: Option<git.Oid> = if info.parents.len() > 0u64 {
+        commit_tree(store.clone(), info.parents[0])
+    } else {
+        .None
+    }
+    let patch: Vec<u8> = diff_tree_patch(store.clone(), parent_tree, .Some(info.tree), 3u64)
+    let patch_text: str = std.text.from_utf8_lossy(patch.view_of())
+    if patch_text.len() > 0u64 {
+        out.push(patch_text)
+    }
+    let _ = try {
+        std.sys.Stdio.write_out(out)?
+        true
+    } catch {
+        _ => false
+    }
+    0u8
+}
+
+/// `blit diff [--from rev] [--to rev]`
+pub fn cmd_diff(from_rev: str, to_rev: str) -> u8 needs { std.sys.FsSys, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let repo: git.Repo = try {
+        open_current_repo()?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("Error: ${e}")
+            return 1u8
+        },
+    }
+    let store: git.object.Store = try {
+        git.object.Store.open(repo.clone())?
+    } catch {
+        _ => return 1u8
+    }
+    let state: State = snapshot_worktree_commit(repo.clone(), read_state(repo.clone()), store.clone())
+    let wc: git.Oid = wc_oid(state.clone()) ?? store_placeholder_oid(store.format)
+    let from_oid: Option<git.Oid> = if from_rev.len() > 0u64 {
+        resolve_rev(repo.clone(), store.clone(), state.clone(), from_rev.clone())
+    } else if state.parent_commit.len() > 0u64 {
+        git.Oid.try_from_hex(state.parent_commit.clone())
+    } else {
+        .None
+    }
+    let to_oid: Option<git.Oid> = if to_rev.len() > 0u64 {
+        resolve_rev(repo.clone(), store.clone(), state.clone(), to_rev.clone())
+    } else {
+        .Some(wc)
+    }
+    let from_tree: Option<git.Oid> = if from_oid is .Some(o) {
+        commit_tree(store.clone(), o)
+    } else {
+        .None
+    }
+    let to_tree: Option<git.Oid> = if to_oid is .Some(o) {
+        commit_tree(store.clone(), o)
+    } else {
+        .None
+    }
+    let patch: Vec<u8> = diff_tree_patch(store.clone(), from_tree, to_tree, 3u64)
+    let _ = try {
+        std.sys.Stdio.write_out(patch)?
+        true
+    } catch {
+        _ => false
+    }
+    0u8
+}
+
+/// `blit new [--no-edit] [description...]` — creates a new work on top of the current working
+/// copy: the current working copy becomes the parent of a fresh empty working copy.
+pub fn cmd_new(message: str) -> u8 needs { std.sys.FsSys, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let repo: git.Repo = try {
+        open_current_repo()?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("Error: ${e}")
+            return 1u8
+        },
+    }
+    let store: git.object.Store = try {
+        git.object.Store.open(repo.clone())?
+    } catch {
+        _ => return 1u8
+    }
+    let state: State = snapshot_worktree_commit(repo.clone(), read_state(repo.clone()), store.clone())
+    let old_wc: git.Oid = wc_oid(state.clone()) ?? store_placeholder_oid(store.format)
+    let old_info: Option<CommitInfo> = read_commit_info(store.clone(), old_wc)
+    let old_change: str = match (old_info) {
+        .Some(i) => i.change_id.clone(),
+        .None => state.working_copy_change_id.clone(),
+    }
+    let new_change: str = new_change_id()
+    let sig: git.object.Signature = signature(repo.clone())
+    // New working copy starts with an empty tree and the old working copy as parent.
+    let empty_tree: git.Oid = empty_tree_oid(repo.objects_dir(), store.format)
+    let parents: Vec<git.Oid> = [old_wc]
+    let new_oid: git.Oid = try {
+        write_blit_commit(
+            repo.objects_dir(), store.format, empty_tree, parents.view_of(), sig.clone(), sig.clone(),
+            new_change.clone(), message.clone(), if message.len() > 0u64 { message.clone() } else { "" },
+        )?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("Error: could not write commit")
+            return 1u8
+        }
+    }
+    let next: State = State {
+        working_copy_commit: new_oid.to_hex(),
+        working_copy_change_id: new_change.clone(),
+        parent_commit: old_wc.to_hex(),
+        parent_change_id: old_change.clone(),
+        operation_count: state.operation_count + 1u64,
+        bookmark: "",
+        description: message.clone(),
+    }
+    let _ = try { write_state(repo.clone(), next.clone())?; true } catch { _ => false }
+    let _ = try {
+        git.refs.write_ref(repo.clone(), REF_WC, new_oid)?
+        true
+    } catch {
+        _ => false
+    }
+    let _ = append_op(repo.clone(), "new", "new empty commit", old_wc.to_hex(), new_oid.to_hex())
+    let _ = try {
+        std.sys.Stdio.write_out("Working copy now at: ${new_change} ${new_oid.short_hex(8u64)}\n")?
+        true
+    } catch {
+        _ => false
+    }
+    0u8
+}
+
+/// `blit describe [message...]` — sets the description of the working-copy commit.
+pub fn cmd_describe(message: str) -> u8 needs { std.sys.FsSys, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process } {
+    let repo: git.Repo = try {
+        open_current_repo()?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("Error: ${e}")
+            return 1u8
+        },
+    }
+    let store: git.object.Store = try {
+        git.object.Store.open(repo.clone())?
+    } catch {
+        _ => return 1u8
+    }
+    let state: State = snapshot_worktree_commit(repo.clone(), read_state(repo.clone()), store.clone())
+    let wc: git.Oid = wc_oid(state.clone()) ?? store_placeholder_oid(store.format)
+    let info_opt: Option<CommitInfo> = read_commit_info(store.clone(), wc)
+    let .Some(info) = info_opt else {
+        std.sys.Stdio.eprintln("Error: cannot read working copy commit")
+        return 1u8
+    }
+    if message.len() == 0u64 {
+        return edit_description(repo, store, state, info)
+    }
+    let sig: git.object.Signature = signature(repo.clone())
+    let new_oid: git.Oid = try {
+        write_blit_commit(
+            repo.objects_dir(), store.format, info.tree, info.parents.view_of(),
+            info.author.clone(), sig, info.change_id.clone(), message.clone(), message.clone(),
+        )?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("Error: could not write commit")
+            return 1u8
+        }
+    }
+    let next: State = State {
+        working_copy_commit: new_oid.to_hex(),
+        working_copy_change_id: info.change_id.clone(),
+        parent_commit: state.parent_commit.clone(),
+        parent_change_id: state.parent_change_id.clone(),
+        operation_count: state.operation_count + 1u64,
+        bookmark: state.bookmark.clone(),
+        description: message.clone(),
+    }
+    let _ = try { write_state(repo.clone(), next.clone())?; true } catch { _ => false }
+    let _ = try {
+        git.refs.write_ref(repo.clone(), REF_WC, new_oid)?
+        true
+    } catch {
+        _ => false
+    }
+    let _ = append_op(repo.clone(), "describe", message.clone(), wc.to_hex(), new_oid.to_hex())
+    0u8
+}
+
+/// Opens `$EDITOR` on a temp file to let the user type a multi-line description.
+priv fn edit_description(repo: git.Repo, store: git.object.Store, state: State, info: CommitInfo) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let editor: str = std.sys.Env.var("EDITOR") ?? "vi"
+    let tmp_path: str = std.path.join_in(std.path.host_flavor(), repo.git_dir.clone(), "blit/COMMIT_EDITMSG")
+    let _ = try {
+        std.sys.Fs.make_dir_all(std.path.join_in(std.path.host_flavor(), repo.git_dir.clone(), "blit"))?
+        true
+    } catch {
+        _ => false
+    }
+    let seed: str = if info.description.len() > 0u64 { info.description.clone() } else { info.message.clone() }
+    let _ = try {
+        std.sys.Fs.write_atomic(tmp_path.clone(), std.bytes.of_str(seed.clone()).view_of())?
+        true
+    } catch {
+        _ => false
+    }
+    let cmd: std.sys.Command = std.sys.argv_command([editor, tmp_path.clone()])
+    let _ = try {
+        std.sys.Process.run_status(cmd)?
+        true
+    } catch {
+        _ => false
+    }
+    let text: str = try {
+        std.sys.Fs.read_text(tmp_path.clone())?
+    } catch {
+        _ => return 1u8
+    }
+    let desc: str = strip_comments(text)
+    let sig: git.object.Signature = signature(repo.clone())
+    let new_oid: git.Oid = try {
+        write_blit_commit(
+            repo.objects_dir(), store.format, info.tree, info.parents.view_of(),
+            info.author.clone(), sig, info.change_id.clone(), desc.clone(), desc.clone(),
+        )?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("Error: command failed")
+            return 1u8
+        }
+    }
+    let next: State = State {
+        working_copy_commit: new_oid.to_hex(),
+        working_copy_change_id: info.change_id.clone(),
+        parent_commit: state.parent_commit.clone(),
+        parent_change_id: state.parent_change_id.clone(),
+        operation_count: state.operation_count + 1u64,
+        bookmark: state.bookmark.clone(),
+        description: desc.clone(),
+    }
+    let _ = try { write_state(repo.clone(), next.clone())?; true } catch { _ => false }
+    let _ = try {
+        git.refs.write_ref(repo.clone(), REF_WC, new_oid)?
+        true
+    } catch {
+        _ => false
+    }
+    let _ = append_op(repo.clone(), "describe", desc.clone(), info.oid.to_hex(), new_oid.to_hex())
+    0u8
+}
+
+/// Drops trailing comment lines and surrounding whitespace from an editor buffer.
+pub fn strip_comments(text: str) -> str {
+    let out: str = ""
+    for line in text.split("\\n") {
+        if std.text.starts_with(line, "#") {
+            continue
+        }
+        out.push(line)
+        out.push("\n")
+    }
+    out.trim().clone()
+}
+
+/// `blit commit [-m msg]` — finalizes the working copy as a commit and prepares a fresh empty
+/// working copy on top of it (like jj's `commit` alias: `describe` then `new`).
+pub fn cmd_commit(message: str) -> u8 needs { std.sys.FsSys, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let repo: git.Repo = try {
+        open_current_repo()?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("Error: ${e}")
+            return 1u8
+        },
+    }
+    let store: git.object.Store = try {
+        git.object.Store.open(repo.clone())?
+    } catch {
+        _ => return 1u8
+    }
+    let state: State = snapshot_worktree_commit(repo.clone(), read_state(repo.clone()), store.clone())
+    let wc: git.Oid = wc_oid(state.clone()) ?? store_placeholder_oid(store.format)
+    let info_opt: Option<CommitInfo> = read_commit_info(store.clone(), wc)
+    let .Some(info) = info_opt else {
+        return 1u8
+    }
+    let final_msg: str = if message.len() > 0u64 {
+        message.clone()
+    } else if info.description.len() > 0u64 {
+        info.description.clone()
+    } else {
+        info.summary.clone()
+    }
+    if final_msg.len() == 0u64 || final_msg == "(no description set)" {
+        std.sys.Stdio.eprintln("Error: no description set; use 'blit describe <message>' or 'blit commit -m <message>'")
+        return 1u8
+    }
+    let sig: git.object.Signature = signature(repo.clone())
+    let committed_oid: git.Oid = try {
+        write_blit_commit(
+            repo.objects_dir(), store.format, info.tree, info.parents.view_of(),
+            info.author.clone(), sig.clone(), info.change_id.clone(), final_msg.clone(), final_msg.clone(),
+        )?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("Error: could not write commit")
+            return 1u8
+        }
+    }
+    // Advance the bookmark if one is active.
+    if state.bookmark.len() > 0u64 {
+        let _ = try {
+            git.refs.write_ref(repo.clone(), git.refs.branch_ref(state.bookmark.clone()), committed_oid)?
+            true
+        } catch {
+            _ => false
+        }
+    }
+    // New empty working copy on top of the committed one.
+    let new_change: str = new_change_id()
+    let empty_tree: git.Oid = empty_tree_oid(repo.objects_dir(), store.format)
+    let parents: Vec<git.Oid> = [committed_oid]
+    let new_oid: git.Oid = try {
+        write_blit_commit(
+            repo.objects_dir(), store.format, empty_tree, parents.view_of(), sig.clone(), sig.clone(),
+            new_change.clone(), "", "",
+        )?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("Error: could not write commit")
+            return 1u8
+        }
+    }
+    let next: State = State {
+        working_copy_commit: new_oid.to_hex(),
+        working_copy_change_id: new_change.clone(),
+        parent_commit: committed_oid.to_hex(),
+        parent_change_id: info.change_id.clone(),
+        operation_count: state.operation_count + 1u64,
+        bookmark: state.bookmark.clone(),
+        description: "",
+    }
+    let _ = try { write_state(repo.clone(), next.clone())?; true } catch { _ => false }
+    let _ = try {
+        git.refs.write_ref(repo.clone(), REF_WC, new_oid)?
+        true
+    } catch {
+        _ => false
+    }
+    let _ = append_op(repo.clone(), "commit", final_msg.clone(), wc.to_hex(), new_oid.to_hex())
+    let _ = try {
+        std.sys.Stdio.write_out("Committed ${committed_oid.short_hex(8u64)}: ${final_msg}\n")?
+        true
+    } catch {
+        _ => false
+    }
+    0u8
+}
+
+/// `blit edit <rev>` — rewrites the working tree to `rev`'s tree and makes the next snapshot
+/// parent `rev`.
+pub fn cmd_edit(rev: str) -> u8 needs { std.sys.FsSys, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let repo: git.Repo = try {
+        open_current_repo()?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("Error: ${e}")
+            return 1u8
+        },
+    }
+    let store: git.object.Store = try {
+        git.object.Store.open(repo.clone())?
+    } catch {
+        _ => return 1u8
+    }
+    let state: State = snapshot_worktree_commit(repo.clone(), read_state(repo.clone()), store.clone())
+    let target_opt: Option<git.Oid> = resolve_rev(repo.clone(), store.clone(), state.clone(), rev.clone())
+    let .Some(target) = target_opt else {
+        std.sys.Stdio.eprintln("Error: revision not found: ${rev}")
+        return 1u8
+    }
+    let old_wc: git.Oid = wc_oid(state.clone()) ?? store_placeholder_oid(store.format)
+    let old_tree: Option<git.Oid> = commit_tree(store.clone(), old_wc)
+    let new_tree: git.Oid = commit_tree(store.clone(), target) ?? old_tree ?? store_placeholder_oid(store.format)
+    let _ = try {
+        checkout_tree(repo.clone(), old_tree, new_tree)?
+        true
+    } catch {
+        _ => false
+    }
+    let info_opt: Option<CommitInfo> = read_commit_info(store.clone(), target)
+    let change_id: str = match (info_opt.clone()) {
+        .Some(i) => i.change_id.clone(),
+        .None => synthetic_change_id(target),
+    }
+    let desc: str = match (info_opt.clone()) {
+        .Some(i) => i.description.clone(),
+        .None => "",
+    }
+    // The edited commit's own first parent becomes `@-`, so `@-` is the commit before the
+    // one now checked out (rather than the old working copy's parent).
+    let new_parent: str = match (info_opt) {
+        .Some(i) => if i.parents.len() > 0u64 { i.parents[0].to_hex() } else { "" },
+        .None => "",
+    }
+    let new_parent_change: str = if new_parent.len() > 0u64 {
+        match (git.Oid.try_from_hex(new_parent.clone())) {
+            .Some(po) => change_id_of(store.clone(), po),
+            .None => "",
+        }
+    } else {
+        ""
+    }
+    let next: State = State {
+        working_copy_commit: target.to_hex(),
+        working_copy_change_id: change_id.clone(),
+        parent_commit: new_parent,
+        parent_change_id: new_parent_change,
+        operation_count: state.operation_count + 1u64,
+        bookmark: state.bookmark.clone(),
+        description: desc.clone(),
+    }
+    let _ = try { write_state(repo.clone(), next.clone())?; true } catch { _ => false }
+    let _ = try {
+        git.refs.write_ref(repo.clone(), REF_WC, target)?
+        true
+    } catch {
+        _ => false
+    }
+    let _ = append_op(repo.clone(), "edit", "edit ${rev}", old_wc.to_hex(), target.to_hex())
+    let _ = try {
+        std.sys.Stdio.write_out("Working copy now at: ${change_id} ${target.short_hex(8u64)} ${desc}\n")?
+        true
+    } catch {
+        _ => false
+    }
+    0u8
+}
+
+/// `blit abandon [rev]` — removes the target commit (default: parent of working copy) from the
+/// working copy chain by grafting its children onto its parent.
+pub fn cmd_abandon(rev: str) -> u8 needs { std.sys.FsSys, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let repo: git.Repo = try {
+        open_current_repo()?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("Error: ${e}")
+            return 1u8
+        },
+    }
+    let store: git.object.Store = try {
+        git.object.Store.open(repo.clone())?
+    } catch {
+        _ => return 1u8
+    }
+    let state: State = snapshot_worktree_commit(repo.clone(), read_state(repo.clone()), store.clone())
+    let target_rev: str = if rev.len() == 0u64 { "@-" } else { rev.clone() }
+    let target_opt: Option<git.Oid> = resolve_rev(repo.clone(), store.clone(), state.clone(), target_rev.clone())
+    let .Some(target) = target_opt else {
+        std.sys.Stdio.eprintln("Error: revision not found: ${target_rev}")
+        return 1u8
+    }
+    let wc: git.Oid = wc_oid(state.clone()) ?? store_placeholder_oid(store.format)
+    if target == wc {
+        std.sys.Stdio.eprintln("Error: cannot abandon the working copy commit; use 'blit new' or 'blit commit' first")
+        return 1u8
+    }
+    let info_opt: Option<CommitInfo> = read_commit_info(store.clone(), target)
+    let .Some(info) = info_opt else {
+        return 1u8
+    }
+    let grandparent: Option<git.Oid> = if info.parents.len() > 0u64 {
+        .Some(info.parents[0])
+    } else {
+        .None
+    }
+    let wc_info: Option<CommitInfo> = read_commit_info(store.clone(), wc)
+    let .Some(wci) = wc_info else {
+        return 1u8
+    }
+    let new_parents: Vec<git.Oid> = if grandparent is .Some(gp) {
+        [gp]
+    } else {
+        []
+    }
+    let sig: git.object.Signature = signature(repo.clone())
+    let new_wc: git.Oid = try {
+        write_blit_commit(
+            repo.objects_dir(), store.format, wci.tree, new_parents.view_of(),
+            wci.author.clone(), sig, wci.change_id.clone(), wci.description.clone(), wci.message.clone(),
+        )?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("Error: command failed")
+            return 1u8
+        }
+    }
+    let next: State = State {
+        working_copy_commit: new_wc.to_hex(),
+        working_copy_change_id: wci.change_id.clone(),
+        parent_commit: if grandparent is .Some(gp) { gp.to_hex() } else { "" },
+        parent_change_id: if grandparent is .Some(gp) { change_id_of(store.clone(), gp) } else { "" },
+        operation_count: state.operation_count + 1u64,
+        bookmark: state.bookmark.clone(),
+        description: wci.description.clone(),
+    }
+    let _ = try { write_state(repo.clone(), next.clone())?; true } catch { _ => false }
+    let _ = try {
+        git.refs.write_ref(repo.clone(), REF_WC, new_wc)?
+        true
+    } catch {
+        _ => false
+    }
+    let _ = append_op(repo.clone(), "abandon", "abandon ${target.short_hex(8u64)}", wc.to_hex(), new_wc.to_hex())
+    let _ = try {
+        std.sys.Stdio.write_out("Abandoned ${target.short_hex(8u64)}; working copy rebased on ${next.parent_commit}\n")?
+        true
+    } catch {
+        _ => false
+    }
+    0u8
+}
+
+/// `blit bookmark create|set|move|delete|list`
+pub fn cmd_bookmark(sub: str, name: str, rev: str) -> u8 needs { std.sys.FsSys, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let repo: git.Repo = try {
+        open_current_repo()?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("Error: ${e}")
+            return 1u8
+        },
+    }
+    let store: git.object.Store = try {
+        git.object.Store.open(repo.clone())?
+    } catch {
+        _ => return 1u8
+    }
+    let state: State = snapshot_worktree_commit(repo.clone(), read_state(repo.clone()), store.clone())
+    let action: str = if sub.len() == 0u64 { "list" } else { sub.clone() }
+    if action == "list" {
+        let branches: Vec<git.refs.Ref> = try { git.refs.list_branches(repo.clone())? } catch { _ => [] }
+        if branches.len() == 0u64 {
+            return 0u8
+        }
+        for b in branches {
+            if b.target is git.refs.RefTarget.Direct { oid: o } {
+                print_line("${b.name} ${o.short_hex(8u64)}")
+            }
+        }
+        return 0u8
+    }
+    if name.len() == 0u64 {
+        std.sys.Stdio.eprintln("Error: bookmark name required")
+        return 1u8
+    }
+    let target_oid: Option<git.Oid> = if rev.len() > 0u64 {
+        resolve_rev(repo.clone(), store.clone(), state.clone(), rev.clone())
+    } else {
+        wc_oid(state.clone())
+    }
+    let .Some(oid) = target_oid else {
+        std.sys.Stdio.eprintln("Error: revision not found")
+        return 1u8
+    }
+    let refname: str = git.refs.branch_ref(name.clone())
+    if action == "delete" {
+        let existed: bool = resolve_optional(repo.clone(), refname.clone()) is .Some(_)
+        if !existed {
+            std.sys.Stdio.eprintln("Error: bookmark not found: ${name}")
+            return 1u8
+        }
+        let res: bool = try {
+            git.refs.delete_ref(repo.clone(), refname.clone())?
+            true
+        } catch {
+            _ => false
+        }
+        if !res {
+            return 1u8
+        }
+        let next: State = State { bookmark: if state.bookmark == name { "" } else { state.bookmark.clone() }, ..state.clone() }
+        let _ = try { write_state(repo.clone(), next)?; true } catch { _ => false }
+        let _ = append_op(repo.clone(), "bookmark delete", name.clone(), oid.to_hex(), "")
+        return 0u8
+    }
+    if action == "create" && resolve_optional(repo.clone(), refname.clone()) is .Some(_) {
+        std.sys.Stdio.eprintln("Error: bookmark already exists: ${name}")
+        return 1u8
+    }
+    let wrote: bool = try {
+        git.refs.write_ref(repo.clone(), refname.clone(), oid)?
+        true
+    } catch {
+        _ => false
+    }
+    if !wrote {
+        std.sys.Stdio.eprintln("Error: cannot write bookmark ${name}")
+        return 1u8
+    }
+    let next: State = State { bookmark: name.clone(), ..state.clone() }
+    let _ = try { write_state(repo.clone(), next)?; true } catch { _ => false }
+    let _ = append_op(repo.clone(), "bookmark ${action}", name.clone(), oid.to_hex(), oid.to_hex())
+    0u8
+}
+
+/// `blit root` — prints the repository root.
+pub fn cmd_root() -> u8 needs { std.sys.FsSys, std.sys.Stdio, std.sys.Fs } {
+    let repo: git.Repo = try {
+        open_current_repo()?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("Error: ${e}")
+            return 1u8
+        },
+    }
+    print_line(repo.root.clone())
+    0u8
+}
+
+/// `blit version`
+pub fn cmd_version() -> u8 needs { std.sys.FsSys, std.sys.Stdio } {
+    print_line(VERSION.clone())
+    0u8
+}
+
+/// `blit op log`
+pub fn cmd_op_log() -> u8 needs { std.sys.FsSys, std.sys.Stdio, std.sys.Fs } {
+    let repo: git.Repo = try {
+        open_current_repo()?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("Error: ${e}")
+            return 1u8
+        },
+    }
+    let ops: Vec<OpRecord> = read_ops(repo.clone())
+    for op in ops {
+        print_line("${op.id} ${op.kind} ${op.description} (${op.before_commit} -> ${op.after_commit})")
+    }
+    0u8
+}
+
+/// `blit undo` — restores the working copy to the previous operation's before-commit.
+pub fn cmd_undo() -> u8 needs { std.sys.FsSys, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let repo: git.Repo = try {
+        open_current_repo()?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("Error: ${e}")
+            return 1u8
+        },
+    }
+    let store: git.object.Store = try {
+        git.object.Store.open(repo.clone())?
+    } catch {
+        _ => return 1u8
+    }
+    let state: State = snapshot_worktree_commit(repo.clone(), read_state(repo.clone()), store.clone())
+    let ops: Vec<OpRecord> = read_ops(repo.clone())
+    if ops.len() == 0u64 {
+        std.sys.Stdio.eprintln("Error: nothing to undo")
+        return 1u8
+    }
+    let last: OpRecord = ops[ops.len() - 1u64].clone()
+    let prev_oid: Option<git.Oid> = git.Oid.try_from_hex(last.before_commit.clone())
+    let .Some(target) = prev_oid else {
+        std.sys.Stdio.eprintln("Error: previous operation has no before-commit")
+        return 1u8
+    }
+    let old_wc: git.Oid = wc_oid(state.clone()) ?? store_placeholder_oid(store.format)
+    let old_tree: Option<git.Oid> = commit_tree(store.clone(), old_wc)
+    let new_tree: git.Oid = commit_tree(store.clone(), target) ?? old_tree ?? store_placeholder_oid(store.format)
+    let _ = try {
+        checkout_tree(repo.clone(), old_tree, new_tree)?
+        true
+    } catch {
+        _ => false
+    }
+    let change_id: str = change_id_of(store.clone(), target)
+    let target_desc: str = match (read_commit_info(store.clone(), target)) {
+        .Some(i) => i.description.clone(),
+        .None => "",
+    }
+    let next: State = State {
+        working_copy_commit: target.to_hex(),
+        working_copy_change_id: change_id.clone(),
+        parent_commit: state.parent_commit.clone(),
+        parent_change_id: state.parent_change_id.clone(),
+        operation_count: state.operation_count + 1u64,
+        bookmark: state.bookmark.clone(),
+        description: target_desc.clone(),
+    }
+    let _ = try { write_state(repo.clone(), next.clone())?; true } catch { _ => false }
+    let _ = try {
+        git.refs.write_ref(repo.clone(), REF_WC, target)?
+        true
+    } catch {
+        _ => false
+    }
+    let _ = append_op(repo.clone(), "undo", "undo ${last.kind}", old_wc.to_hex(), target.to_hex())
+    let _ = try {
+        std.sys.Stdio.write_out("Undid operation ${last.id} (${last.kind}); working copy now at ${change_id} ${target.short_hex(8u64)}\n")?
+        true
+    } catch {
+        _ => false
+    }
+    0u8
+}
+
+// ---------------------------------------------------------------------------------------------
+// Git interoperability commands
+// ---------------------------------------------------------------------------------------------
+
+/// `blit git init [--sha256] [path]` — alias for `blit init`.
+pub fn cmd_git_init(sha256: bool, path: str) -> u8 needs { std.sys.FsSys, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env } {
+    cmd_init(sha256, path)
+}
+
+/// `blit git remote add <name> <url>` / `blit git remote list`
+pub fn cmd_git_remote(sub: str, name: str, url: str) -> u8 needs { std.sys.FsSys, std.sys.Stdio, std.sys.Fs } {
+    let repo: git.Repo = try {
+        open_current_repo()?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("Error: ${e}")
+            return 1u8
+        },
+    }
+    if sub == "list" || sub.len() == 0u64 {
+        let cfg: git.config.Config = git.repo_config(repo.clone())
+        for (rname, rurl) in git.config.remotes(cfg) {
+            print_line("${rname}\t${rurl}")
+        }
+        return 0u8
+    }
+    if sub == "add" || sub == "set-url" {
+        if name.len() == 0u64 || url.len() == 0u64 {
+            std.sys.Stdio.eprintln("Error: usage: blit git remote add <name> <url>")
+            return 1u8
+        }
+        let _ = try {
+            git.set_remote_url(repo.clone(), name.clone(), url.clone())?
+            true
+        } catch {
+            _ => false
+        }
+        return 0u8
+    }
+    if sub == "remove" || sub == "rm" {
+        let _ = try {
+            git.remove_remote(repo.clone(), name.clone())?
+            true
+        } catch {
+            _ => false
+        }
+        return 0u8
+    }
+    std.sys.Stdio.eprintln("Error: unknown remote subcommand: ${sub}")
+    1u8
+}
+
+/// Finds a remote URL by name in repository config (falling back to treating `name` as a URL).
+pub fn remote_url_for(repo: git.Repo, name: str) -> Option<str> needs { std.sys.Fs } {
+    let cfg: git.config.Config = git.repo_config(repo)
+    for (rname, rurl) in git.config.remotes(cfg) {
+        if rname == name {
+            return .Some(rurl.clone())
+        }
+    }
+    if std.text.starts_with(name, "https://") || std.text.starts_with(name, "http://") {
+        return .Some(name.clone())
+    }
+    .None
+}
+
+/// Result of installing a fetched pack: number of objects resolved/written.
+pub struct InstalledFetch {
+    pub ok: bool
+    pub message: str
+    pub objects: u64
+}
+
+/// Applies a fetched pack to `repo`: resolves its objects (including thin-pack deltas against the
+/// existing object store) and writes them as loose objects. Returns the count.
+pub fn install_fetched_pack(repo: git.Repo, fmt: git.ObjectFormat, pack: [u8]) -> InstalledFetch needs { std.sys.Fs } {
+    if pack.len() == 0u64 {
+        return InstalledFetch { ok: true, message: "no objects", objects: 0u64 }
+    }
+    let objects_dir: str = repo.objects_dir()
+    let objs_opt: Option<Vec<git.pack.ResolvedObject>> = try {
+        .Some(git.pack.resolve_pack_with_store(fmt, pack, objects_dir.clone())?)
+    } catch {
+        _ => .None
+    }
+    let .Some(objs) = objs_opt else {
+        return InstalledFetch { ok: false, message: "could not resolve fetched pack", objects: 0u64 }
+    }
+    let wrote: bool = try {
+        for o in objs {
+            let _ = git.object.write_loose_object(objects_dir.clone(), fmt, o.kind, o.data.view_of())?
+        }
+        true
+    } catch {
+        _ => false
+    }
+    if !wrote {
+        return InstalledFetch { ok: false, message: "could not write fetched objects", objects: 0u64 }
+    }
+    InstalledFetch { ok: true, message: "ok", objects: objs.len() }
+}
+
+/// `blit git fetch [remote]` — fetches refs and objects over smart HTTP(S).
+pub fn cmd_git_fetch(remote: str) -> u8 needs { http.Client, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let repo: git.Repo = try {
+        open_current_repo()?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("Error: ${e}")
+            return 1u8
+        },
+    }
+    let remote_name: str = if remote.len() == 0u64 { "origin" } else { remote.clone() }
+    let url_opt: Option<str> = remote_url_for(repo.clone(), remote_name.clone())
+    let .Some(url) = url_opt else {
+        std.sys.Stdio.eprintln("Error: remote not found: ${remote_name}")
+        return 1u8
+    }
+    let fmt: git.ObjectFormat = try {
+        repo.object_format()?
+    } catch {
+        _ => git.ObjectFormat.Sha1
+    }
+    let refs: Vec<git.protocol.RemoteRef> = try {
+        git.transport.list_remote_refs(url.clone())?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("Error: fetch failed: could not list remote refs from ${url}")
+            return 1u8
+        },
+    }
+    let wants: Vec<git.Oid> = []
+    for r in refs {
+        if r.oid == git.Oid.zero(fmt) {
+            continue
+        }
+        if !wants.contains(r.oid.clone()) {
+            wants.push(r.oid.clone())
+        }
+    }
+    if wants.len() == 0u64 {
+        print_line("Nothing to fetch from ${remote_name}")
+        return 0u8
+    }
+    let haves: Vec<git.Oid> = local_haves(repo.clone(), fmt)
+    let result: git.transport.HttpFetchResult = try {
+        git.transport.fetch_objects(url.clone(), wants.view_of(), haves.view_of(), "")?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("Error: fetch failed")
+            return 1u8
+        },
+    }
+    let inst: InstalledFetch = install_fetched_pack(repo.clone(), fmt, result.reply.pack.view_of())
+    if !inst.ok {
+        std.sys.Stdio.eprintln("Error: ${inst.message}")
+        return 1u8
+    }
+    // Update remote-tracking refs.
+    for r in refs {
+        if std.text.starts_with(r.name, "refs/heads/") {
+            let branch: str = r.name[11u64..r.name.len].clone()
+            let tname: str = git.refs.remote_tracking_ref(remote_name.clone(), branch.clone())
+            let _ = try {
+                git.refs.write_ref(repo.clone(), tname, r.oid)?
+                true
+            } catch {
+                _ => false
+            }
+            if r.symref_target is .Some(_) {
+                // Also update local branch if it does not exist yet (like clone).
+            }
+        }
+    }
+    let _ = append_op(repo.clone(), "git fetch", "fetch from ${remote_name}", "", "")
+    print_line("Fetched ${inst.objects} objects from ${url}")
+    0u8
+}
+
+/// Existing local commit tips (HEAD branch, remote-tracking refs, blit working copy) for
+/// incremental fetches.
+priv fn local_haves(repo: git.Repo, fmt: git.ObjectFormat) -> Vec<git.Oid> needs { std.sys.Fs } {
+    let out: Vec<git.Oid> = []
+    if resolve_optional(repo.clone(), "HEAD") is .Some(oid) {
+        out.push(oid)
+    }
+    for r in list_refs_or_empty(repo.clone(), "refs/") {
+        if r.target is git.refs.RefTarget.Direct { oid: o } {
+            if !out.contains(o) {
+                out.push(o)
+            }
+        }
+    }
+    let state: State = read_state(repo.clone())
+    if wc_oid(state) is .Some(w) {
+        if !out.contains(w) {
+            out.push(w)
+        }
+    }
+    let _ = fmt
+    out
+}
+
+/// `blit git clone <url> [dir]` — clones a repository over smart HTTP(S).
+pub fn cmd_git_clone(url: str, dir: str) -> u8 needs { http.Client, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process } {
+    if url.len() == 0u64 {
+        std.sys.Stdio.eprintln("Error: usage: blit git clone <url> [dir]")
+        return 1u8
+    }
+    let target: str = if dir.len() > 0u64 {
+        dir.clone()
+    } else {
+        default_clone_dir(url.clone())
+    }
+    let refs: Vec<git.protocol.RemoteRef> = try {
+        git.transport.list_remote_refs(url.clone())?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("Error: clone failed")
+            return 1u8
+        }
+    }
+    let fmt: git.ObjectFormat = if refs.len() > 0u64 && refs[0].oid.raw_len() == 32u64 { .Sha256 } else { .Sha1 }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let _ = try {
+        std.sys.Fs.make_dir_all(target.clone())?
+        true
+    } catch {
+        _ => false
+    }
+    let exists: bool = try {
+        std.sys.Fs.exists(std.path.join_in(flavor, target.clone(), ".git/HEAD"))?
+    } catch {
+        _ => false
+    }
+    if exists {
+        std.sys.Stdio.eprintln("Error: destination already contains a repository: ${target}")
+        return 1u8
+    }
+    let repo: git.Repo = try {
+        git.init(target.clone(), fmt)?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("Error: clone failed")
+            return 1u8
+        }
+    }
+    let wants: Vec<git.Oid> = []
+    for r in refs {
+        if r.oid == git.Oid.zero(fmt) {
+            continue
+        }
+        if !wants.contains(r.oid.clone()) {
+            wants.push(r.oid.clone())
+        }
+    }
+    let result: git.transport.HttpFetchResult = try {
+        git.transport.fetch_objects(url.clone(), wants.view_of(), [], "")?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("Error: clone failed")
+            return 1u8
+        },
+    }
+    let inst: InstalledFetch = install_fetched_pack(repo.clone(), fmt, result.reply.pack.view_of())
+    if !inst.ok {
+        std.sys.Stdio.eprintln("Error: ${inst.message}")
+        return 1u8
+    }
+    let _ = try {
+        git.set_remote_url(repo.clone(), "origin", url.clone())?
+        true
+    } catch {
+        _ => false
+    }
+    let default_branch: str = default_remote_branch(refs.view_of(), "main")
+    let store: git.object.Store = try {
+        git.object.Store.open(repo.clone())?
+    } catch {
+        _ => return 1u8
+    }
+    // Write remote-tracking refs and the local branch for the default branch.
+    for r in refs {
+        if std.text.starts_with(r.name, "refs/heads/") {
+            let branch: str = r.name[11u64..r.name.len].clone()
+            let _ = try {
+                git.refs.write_ref(repo.clone(), git.refs.remote_tracking_ref("origin", branch.clone()), r.oid)?
+                true
+            } catch {
+                _ => false
+            }
+        }
+    }
+    let head_oid: Option<git.Oid> = find_remote_oid(refs.view_of(), "refs/heads/${default_branch}")
+    if head_oid is .Some(ho) {
+        let _ = try {
+            git.refs.write_ref(repo.clone(), git.refs.branch_ref(default_branch.clone()), ho)?
+            true
+        } catch {
+            _ => false
+        }
+        let _ = try { git.refs.set_head_branch(repo.clone(), default_branch.clone())?; true } catch { _ => false }
+        let tree: Option<git.Oid> = commit_tree(store.clone(), ho)
+        if tree is .Some(t) {
+            let _ = try {
+                checkout_tree(repo.clone(), .None, t)?
+                true
+            } catch {
+                _ => false
+            }
+        }
+        // Set up Blit working-copy state pointing at a fresh empty working copy on top of the
+        // cloned default branch commit.
+        let empty_tree: git.Oid = empty_tree_oid(repo.objects_dir(), store.format)
+        let sig: git.object.Signature = signature(repo.clone())
+        let change_id: str = new_change_id()
+        let wc_oid_new: git.Oid = try {
+            write_blit_commit(
+                repo.objects_dir(), store.format, tree ?? empty_tree, [ho],
+                sig.clone(), sig.clone(), change_id.clone(), "", "",
+            )?
+        } catch {
+            _ => ho
+        }
+        let state: State = State {
+            working_copy_commit: wc_oid_new.to_hex(),
+            working_copy_change_id: change_id,
+            parent_commit: ho.to_hex(),
+            parent_change_id: change_id_of(store.clone(), ho),
+            operation_count: 1u64,
+            bookmark: default_branch.clone(),
+        }
+        let _ = try { write_state(repo.clone(), state.clone())?; true } catch { _ => false }
+        let _ = try {
+            git.refs.write_ref(repo.clone(), REF_WC, wc_oid_new)?
+            true
+        } catch {
+            _ => false
+        }
+        let _ = append_op(repo.clone(), "clone", "clone from ${url}", "", ho.to_hex())
+    }
+    print_line("Cloned into ${target} (${inst.objects} objects)")
+    0u8
+}
+
+fn default_clone_dir(url: str) -> str {
+    let trimmed: str = trim_trailing_slashes(url)
+    let last_slash: Option<u64> = try {
+        .Some(std.text.rfind(trimmed.clone(), "/")?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    if last_slash is .Some(pos) {
+        let base: str = trimmed[pos + 1u64..trimmed.len].clone()
+        if base.len() > 0u64 {
+            return base
+        }
+    }
+    "repo"
+}
+
+fn trim_trailing_slashes(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '/' {
+        end = end - 1u64
+    }
+    s[0u64..end].clone()
+}
+
+fn default_remote_branch(refs: [git.protocol.RemoteRef], fallback: str) -> str {
+    for r in refs {
+        if r.name == "HEAD" {
+            if r.symref_target is .Some(target) {
+                if std.text.starts_with(target, "refs/heads/") {
+                    return target[11u64..target.len].clone()
+                }
+            }
+        }
+    }
+    for r in refs {
+        if r.name == "refs/heads/main" {
+            return "main"
+        }
+        if r.name == "refs/heads/master" {
+            return "master"
+        }
+    }
+    for r in refs {
+        if std.text.starts_with(r.name, "refs/heads/") {
+            return r.name[11u64..r.name.len].clone()
+        }
+    }
+    fallback.clone()
+}
+
+fn find_remote_oid(refs: [git.protocol.RemoteRef], name: str) -> Option<git.Oid> {
+    for r in refs {
+        if r.name == name {
+            return .Some(r.oid)
+        }
+    }
+    .None
+}
+
+/// `blit git push [remote] [--bookmark name]` — pushes the current parent commit (or a bookmark)
+/// to a remote over smart HTTP(S).
+pub fn cmd_git_push(remote: str, bookmark: str) -> u8 needs { http.Client, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let repo: git.Repo = try {
+        open_current_repo()?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("Error: ${e}")
+            return 1u8
+        },
+    }
+    let remote_name: str = if remote.len() == 0u64 { "origin" } else { remote.clone() }
+    let url_opt: Option<str> = remote_url_for(repo.clone(), remote_name.clone())
+    let .Some(url) = url_opt else {
+        std.sys.Stdio.eprintln("Error: remote not found: ${remote_name}")
+        return 1u8
+    }
+    let store: git.object.Store = try {
+        git.object.Store.open(repo.clone())?
+    } catch {
+        _ => return 1u8
+    }
+    let state: State = snapshot_worktree_commit(repo.clone(), read_state(repo.clone()), store.clone())
+    let fmt: git.ObjectFormat = store.format
+    // Determine the commit and branch to push: explicit bookmark, state bookmark, or parent commit.
+    let branch: str = if bookmark.len() > 0u64 {
+        bookmark.clone()
+    } else if state.bookmark.len() > 0u64 {
+        state.bookmark.clone()
+    } else if (try { git.refs.head_branch(repo.clone())? } catch { _ => .None }) is .Some(b) {
+        b
+    } else {
+        "main"
+    }
+    let target_oid: Option<git.Oid> = if resolve_optional(repo.clone(), git.refs.branch_ref(branch.clone())) is .Some(o) {
+        .Some(o)
+    } else if state.parent_commit.len() > 0u64 {
+        git.Oid.try_from_hex(state.parent_commit.clone())
+    } else {
+        wc_oid(state.clone())
+    }
+    let .Some(oid) = target_oid else {
+        std.sys.Stdio.eprintln("Error: nothing to push")
+        return 1u8
+    }
+    if oid == git.Oid.zero(fmt) {
+        std.sys.Stdio.eprintln("Error: nothing to push")
+        return 1u8
+    }
+    // What does the remote already have?
+    let remote_refs: Vec<git.protocol.RemoteRef> = try {
+        git.transport.list_remote_refs(url.clone())?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("Error: push failed")
+            return 1u8
+        },
+    }
+    let remote_ref_name: str = git.refs.branch_ref(branch.clone())
+    let old_oid: git.Oid = match (find_remote_oid(remote_refs.view_of(), remote_ref_name.clone())) {
+        .Some(o) => o,
+        .None => git.Oid.zero(fmt),
+    }
+    if old_oid == oid {
+        print_line("Everything up-to-date")
+        return 0u8
+    }
+    // Build a pack of all objects reachable from `oid` not reachable from `old_oid`.
+    let work_tree: str = repo.root.clone()
+    let repo_read: git.Repo = try {
+        git.open(work_tree)?
+    } catch {
+        _ => repo.clone()
+    }
+    let objects_flat: Vec<git.tree.FlatEntry> = []
+    let store2: git.object.Store = store.clone()
+    let objs: Vec<git.pack.PackInput> = collect_commit_objects(store2, oid, if old_oid == git.Oid.zero(fmt) { .None } else { .Some(old_oid) })
+    let (pack, _idx, _count): (Vec<u8>, Vec<u8>, u32) = git.pack.encode_pack_with_index(fmt, objs.view_of())
+    let commands: Vec<git.protocol.PushCommand> = [git.protocol.PushCommand { old_oid, new_oid: oid, name: remote_ref_name.clone() }]
+    let _ = try {
+        git.transport.push_objects(url.clone(), commands.view_of(), pack.view_of(), "")?
+        true
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("Error: push failed")
+            return 1u8
+        }
+    }
+    let _ = try {
+        git.refs.write_ref(repo.clone(), git.refs.remote_tracking_ref(remote_name.clone(), branch.clone()), oid)?
+        true
+    } catch {
+        _ => false
+    }
+    let _ = append_op(repo.clone(), "git push", "push ${branch} to ${remote_name}", "", oid.to_hex())
+    let _ = (repo_read, objects_flat)
+    print_line("Pushed ${branch} (${oid.short_hex(8u64)}) to ${url}")
+    0u8
+}
+
+/// Collects all objects reachable from `want` and not reachable from `exclude` (commits, trees,
+/// blobs, tags) as pack inputs, reading from `store`.
+pub fn collect_commit_objects(store: git.object.Store, want: git.Oid, exclude: Option<git.Oid>) -> Vec<git.pack.PackInput> needs { std.sys.Fs } {
+    let out: Vec<git.pack.PackInput> = []
+    let excluded: Set<git.Oid> = Set.new()
+    if exclude is .Some(ex) {
+        collect_reachable_all(store.clone(), ex, mut excluded)
+    }
+    let seen: Set<git.Oid> = Set.new()
+    collect_reachable_new(store.clone(), want, excluded.clone(), mut seen, mut out)
+    out
+}
+
+priv fn collect_reachable_new(
+    store: git.object.Store, start: git.Oid, excluded: Set<git.Oid>,
+    mut seen: Set<git.Oid>, mut out: Vec<git.pack.PackInput>,
+) needs { std.sys.Fs } {
+    let stack: Vec<git.Oid> = [start]
+    while stack.len() > 0u64 {
+        let cur: git.Oid = stack[stack.len() - 1u64]
+        stack.truncate(stack.len() - 1u64)
+        if excluded.contains(cur) || !seen.insert(cur) {
+            continue
+        }
+        let st: git.object.Store = store.clone()
+        let obj_opt: Option<git.object.Object> = try {
+            .Some(st.read(cur)?)
+        } catch {
+            _ => .None
+        }
+        let .Some(obj) = obj_opt else { continue }
+        out.push(git.pack.PackInput { kind: obj.kind, data: obj.data.clone() })
+        match (obj.kind) {
+            git.ObjectKind.Commit => {
+                let c_opt: Option<git.object.Commit> = try {
+                    .Some(git.object.parse_commit(st.format, obj.data.view_of())?)
+                } catch {
+                    _ => .None
+                }
+                if c_opt is .Some(c) {
+                    let c: git.object.Commit = c_opt ?? git.object.Commit {
+                        tree: cur, parents: [], author: signature_placeholder(),
+                        committer: signature_placeholder(), message: "", summary: "",
+                    }
+                    stack.push(c.tree)
+                    for p in c.parents {
+                        if !excluded.contains(p) {
+                            stack.push(p)
+                        }
+                    }
+                }
+            },
+            git.ObjectKind.Tree => {
+                let t_opt: Option<git.object.Tree> = try {
+                    .Some(git.object.parse_tree(st.format, obj.data.view_of())?)
+                } catch {
+                    _ => .None
+                }
+                if t_opt is .Some(t) {
+                    let t: git.object.Tree = t_opt ?? git.object.Tree { entries: [] }
+                    for e in t.entries {
+                        stack.push(e.oid)
+                    }
+                }
+            },
+            git.ObjectKind.Tag => {
+                let tag_opt: Option<git.object.Tag> = try {
+                    .Some(git.object.parse_tag(st.format, obj.data.view_of())?)
+                } catch {
+                    _ => .None
+                }
+                if tag_opt is .Some(t) {
+                    let t: git.object.Tag = tag_opt ?? git.object.Tag { target: cur, target_kind: .Commit, name: "", tagger: .None, message: "" }
+                    stack.push(t.target)
+                }
+            },
+            _ => (),
+        }
+    }
+    ()
+}
+
+priv fn collect_reachable_all(store: git.object.Store, start: git.Oid, mut out: Set<git.Oid>) needs { std.sys.Fs } {
+    let stack: Vec<git.Oid> = [start]
+    while stack.len() > 0u64 {
+        let cur: git.Oid = stack[stack.len() - 1u64]
+        stack.truncate(stack.len() - 1u64)
+        if !out.insert(cur) {
+            continue
+        }
+        let st: git.object.Store = store.clone()
+        let obj_opt: Option<git.object.Object> = try {
+            .Some(st.read(cur)?)
+        } catch {
+            _ => .None
+        }
+        let .Some(obj) = obj_opt else { continue }
+        match (obj.kind) {
+            git.ObjectKind.Commit => {
+                let c_opt: Option<git.object.Commit> = try {
+                    .Some(git.object.parse_commit(st.format, obj.data.view_of())?)
+                } catch {
+                    _ => .None
+                }
+                if c_opt is .Some(c) {
+                    let c: git.object.Commit = c_opt ?? git.object.Commit {
+                        tree: cur, parents: [], author: signature_placeholder(),
+                        committer: signature_placeholder(), message: "", summary: "",
+                    }
+                    stack.push(c.tree)
+                    for p in c.parents {
+                        stack.push(p)
+                    }
+                }
+            },
+            git.ObjectKind.Tree => {
+                let t_opt: Option<git.object.Tree> = try {
+                    .Some(git.object.parse_tree(st.format, obj.data.view_of())?)
+                } catch {
+                    _ => .None
+                }
+                if t_opt is .Some(t) {
+                    let t: git.object.Tree = t_opt ?? git.object.Tree { entries: [] }
+                    for e in t.entries {
+                        stack.push(e.oid)
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+}

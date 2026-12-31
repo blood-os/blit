@@ -1,0 +1,278 @@
+/// Server-side Git smart HTTP frontend: `GET /<repo>/info/refs?service=git-upload-pack|git-receive-pack`
+/// and `POST /<repo>/git-upload-pack|git-receive-pack` over Blood's `http.App`. Protocol framing,
+/// advertisements, fetch/push handling, and object collection live in `git.protocol`; this module
+/// owns routing, repository path resolution, service policy, and HTTP replies.
+namespace gitserver
+
+/// Configuration for the smart HTTP server: the directory containing repositories (bare repos
+/// or working trees, addressed as `<root_dir>/<repo path>`), and which services are enabled.
+pub struct Config {
+    pub project_root: str
+    pub enable_upload_pack: bool = true
+    pub enable_receive_pack: bool = true
+    /// Refuse pushes that are not fast-forward updates.
+    pub require_fast_forward: bool = true
+    /// Cap on objects returned per fetch (`0` = no cap).
+    pub max_fetch_objects: u64 = 100_000u64
+}
+
+/// Builds a default server config rooted at `project_root`.
+pub fn Config.new(project_root: str) -> Config {
+    Config { project_root: project_root.clone() }
+}
+
+/// Builds a git `Repo` for a directory that is either a bare repository or a working tree.
+pub fn open_repository(path: str) -> Option<git.Repo> needs { std.sys.Fs } {
+    try {
+        .Some(git.open(path)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+/// Resolves the repository directory for a URL path segment (relative to `project_root`),
+/// returning `.None` for paths with `..` or NUL or that escape the root.
+pub fn resolve_repo_path(project_root: str, rel: str) -> Option<str> needs { std.sys.Fs } {
+    let clean: str = rel.trim()
+    if clean.len() == 0u64 {
+        return .None
+    }
+    for i in 0..clean.len() {
+        let c: u8 = clean.byte(i)
+        if c == 0u8 {
+            return .None
+        }
+    }
+    if std.text.contains(clean, "..") {
+        return .None
+    }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let joined: str = std.path.join_in(flavor, project_root.clone(), clean.clone())
+    try {
+        let root_resolved: str = std.sys.Fs.resolve(project_root.clone())?
+        let target_resolved: str = std.sys.Fs.resolve(joined)?
+        if !std.path.is_under_in(flavor, target_resolved.clone(), root_resolved.clone()) {
+            return .None
+        }
+        .Some(target_resolved)
+    } catch {
+        _ => .None,
+    }
+}
+
+/// Parses a `?service=<name>` query value from raw query bytes.
+pub fn query_service(query: [u8]) -> Option<str> {
+    let text: str = std.text.from_utf8_lossy(query)
+    for part in text.split("&") {
+        let eq: u64 = std.bytes.find_byte(part, 0u64, part.len(), '=')
+        if eq < part.len() && part[0u64..eq] == "service" {
+            return .Some(part[eq + 1u64..part.len].clone())
+        }
+    }
+    .None
+}
+
+/// Result of a server-side request handler: HTTP status and raw body bytes.
+pub struct Reply {
+    pub status: u16 = 200u16
+    pub content_type: str = ""
+    pub headers: Vec<(str, str)> = []
+    pub body: Vec<u8> = []
+}
+
+/// Builds a plain response body.
+pub fn reply_text(status: u16, content_type: str, text: str) -> Reply {
+    Reply {
+        status,
+        content_type: content_type.clone(),
+        headers: [],
+        body: std.bytes.of_str(text),
+    }
+}
+
+/// Builds a binary response.
+pub fn reply_bytes(status: u16, content_type: str, move body: Vec<u8>) -> Reply {
+    Reply { status, content_type: content_type.clone(), headers: [], body }
+}
+
+priv fn append_line(mut out: Vec<u8>, line: str) {
+    let _ = try {
+        git.protocol.pkt_append_line(mut out, line)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+/// Handles `GET .../info/refs?service=<service>` and returns a smart HTTP reply.
+pub fn serve_info_refs(
+    cfg: Config, repo_rel: str, query: [u8], protocol_header: Option<str>,
+) -> Reply needs { std.sys.Fs } {
+    let service: Option<str> = query_service(query)
+    let .Some(svc) = service else {
+        return reply_text(400u16, "text/plain", "missing service parameter")
+    }
+    if svc != SERVICE_UPLOAD_PACK && svc != SERVICE_RECEIVE_PACK {
+        return reply_text(403u16, "text/plain", "unsupported service")
+    }
+    if svc == SERVICE_UPLOAD_PACK && !cfg.enable_upload_pack {
+        return reply_text(403u16, "text/plain", "Service not enabled: 'upload-pack'")
+    }
+    if svc == SERVICE_RECEIVE_PACK && !cfg.enable_receive_pack {
+        return reply_text(403u16, "text/plain", "Service not enabled: 'receive-pack'")
+    }
+    let dir: Option<str> = resolve_repo_path(cfg.project_root.clone(), repo_rel.clone())
+    let .Some(repo_dir) = dir else {
+        return reply_text(404u16, "text/plain", "Not Found")
+    }
+    let repo_opt: Option<git.Repo> = open_repository(repo_dir)
+    let .Some(repo) = repo_opt else {
+        return reply_text(404u16, "text/plain", "Not Found")
+    }
+    let fmt: git.ObjectFormat = try {
+        repo.object_format()?
+    } catch {
+        _ => git.ObjectFormat.Sha1
+    }
+    let wants_v2: bool = if protocol_header is .Some(ph) {
+        std.text.contains(ph, "version=2")
+    } else {
+        false
+    }
+    let body: Vec<u8> = []
+    let ct: str = "application/x-${svc}-advertisement"
+    if svc == SERVICE_UPLOAD_PACK {
+        if wants_v2 {
+            body.push_bytes(git.protocol.advertisement(fmt).view_of())
+        } else {
+            append_line(mut body, "# service=${svc}")
+            git.protocol.pkt_append_flush(mut body)
+            let refs: Vec<git.protocol.RemoteRef> = git.protocol.repo_refs_for_advert(repo.clone())
+            let head: Option<str> = try {
+                git.refs.head_branch(repo.clone())?
+            } catch {
+                _ => .None,
+            }
+            body.push_bytes(git.protocol.advertisement_v1_upload(fmt, refs.view_of(), head).view_of())
+        }
+    } else {
+        append_line(mut body, "# service=${svc}")
+        git.protocol.pkt_append_flush(mut body)
+        let refs: Vec<git.protocol.RemoteRef> = git.protocol.repo_refs_for_advert(repo.clone())
+        body.push_bytes(git.protocol.advertisement_v1_receive(fmt, refs.view_of()).view_of())
+    }
+    let no_cache: Vec<(str, str)> = [
+        ("Expires", "Fri, 01 Jan 1980 00:00:00 GMT"),
+        ("Pragma", "no-cache"),
+        ("Cache-Control", "no-cache, max-age=0, must-revalidate"),
+    ]
+    Reply { status: 200u16, content_type: ct, headers: no_cache, body }
+}
+
+/// Handles `POST .../git-upload-pack` (fetch) or `POST .../git-receive-pack` (push) with raw
+/// request bytes and returns a smart HTTP reply.
+pub fn serve_rpc(
+    cfg: Config, repo_rel: str, service: str, body: [u8], protocol_header: Option<str>,
+) -> Reply needs { std.sys.Fs } {
+    if service == SERVICE_UPLOAD_PACK && !cfg.enable_upload_pack {
+        return reply_text(403u16, "text/plain", "Service not enabled: 'upload-pack'")
+    }
+    if service == SERVICE_RECEIVE_PACK && !cfg.enable_receive_pack {
+        return reply_text(403u16, "text/plain", "Service not enabled: 'receive-pack'")
+    }
+    let dir: Option<str> = resolve_repo_path(cfg.project_root.clone(), repo_rel.clone())
+    let .Some(repo_dir) = dir else {
+        return reply_text(404u16, "text/plain", "Not Found")
+    }
+    let repo_opt: Option<git.Repo> = open_repository(repo_dir)
+    let .Some(repo) = repo_opt else {
+        return reply_text(404u16, "text/plain", "Not Found")
+    }
+    let reply: Reply = if service == SERVICE_UPLOAD_PACK {
+        let _ = protocol_header
+        reply_bytes(
+            200u16, "application/x-git-upload-pack-result",
+            git.protocol.serve_upload_pack(repo, body),
+        )
+    } else if service == SERVICE_RECEIVE_PACK {
+        let opts: git.protocol.Options = git.protocol.Options {
+            require_fast_forward: cfg.require_fast_forward,
+        }
+        reply_bytes(
+            200u16, "application/x-git-receive-pack-result",
+            git.protocol.serve_receive_pack(repo, body, opts),
+        )
+    } else {
+        reply_text(403u16, "text/plain", "unsupported service")
+    }
+    let no_cache: Vec<(str, str)> = [
+        ("Expires", "Fri, 01 Jan 1980 00:00:00 GMT"),
+        ("Pragma", "no-cache"),
+        ("Cache-Control", "no-cache, max-age=0, must-revalidate"),
+    ]
+    Reply { status: reply.status, content_type: reply.content_type.clone(), headers: no_cache, body: reply.body }
+}
+
+/// `http.App` layer serving smart HTTP Git repositories under a project root.
+pub layer App(root: Config): http.App needs { std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/*rest", 0u32)?
+        b.add(.Post, "/*rest", 1u32)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) {
+            return res
+        }
+        let raw_path: str = std.text.from_utf8_lossy(req.path())
+        let path: str = ""
+        std.enc.push_percent_decode_lossy(mut path, raw_path)
+        let query: [u8] = req.query()
+        let proto: Option<str> = req.header("Git-Protocol")
+        let repo_rel: str = ""
+        if std.text.ends_with(path, "/info/refs") {
+            repo_rel = path[0u64..path.len() - 10u64].clone()
+            while repo_rel.len() > 0u64 && repo_rel.byte(0u64) == '/' {
+                repo_rel = repo_rel[1u64..repo_rel.len()].clone()
+            }
+            let reply: Reply = serve_info_refs(root.clone(), repo_rel.clone(), query, proto)
+            return reply_to_http(move reply)
+        }
+        if std.text.ends_with(path, "/git-upload-pack") {
+            repo_rel = path[0u64..path.len() - 16u64].clone()
+            while repo_rel.len() > 0u64 && repo_rel.byte(0u64) == '/' {
+                repo_rel = repo_rel[1u64..repo_rel.len()].clone()
+            }
+            let ct: str = req.header("Content-Type") ?? ""
+            if !std.text.starts_with(ct, "application/x-${SERVICE_UPLOAD_PACK}-request") {
+                let bad: Reply = reply_text(415u16, "text/plain", "Unsupported Media Type: expected application/x-git-upload-pack-request")
+                return reply_to_http(move bad)
+            }
+            let reply: Reply = serve_rpc(root.clone(), repo_rel.clone(), SERVICE_UPLOAD_PACK, req.body_bytes(), proto)
+            return reply_to_http(move reply)
+        }
+        if std.text.ends_with(path, "/git-receive-pack") {
+            repo_rel = path[0u64..path.len() - 17u64].clone()
+            while repo_rel.len() > 0u64 && repo_rel.byte(0u64) == '/' {
+                repo_rel = repo_rel[1u64..repo_rel.len()].clone()
+            }
+            let ct: str = req.header("Content-Type") ?? ""
+            if !std.text.starts_with(ct, "application/x-${SERVICE_RECEIVE_PACK}-request") {
+                let bad: Reply = reply_text(415u16, "text/plain", "Unsupported Media Type: expected application/x-git-receive-pack-request")
+                return reply_to_http(move bad)
+            }
+            let reply: Reply = serve_rpc(root.clone(), repo_rel.clone(), SERVICE_RECEIVE_PACK, req.body_bytes(), proto)
+            return reply_to_http(move reply)
+        }
+        http.Response.status(404u16)
+    }
+}
+
+/// Converts an internal [[Reply]] into an `http.Response`, applying headers and content type.
+pub fn reply_to_http(move reply: Reply) -> http.Response {
+    let resp: http.Response = http.Response.bytes(reply.status, move reply.body)
+    resp = resp.with_content_type(reply.content_type.clone())
+    for (name, value) in reply.headers {
+        resp = resp.with_header(name.clone(), value.clone())
+    }
+    resp
+}

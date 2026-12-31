@@ -1,0 +1,17 @@
+/// `gitserver`: server-side Git smart HTTP protocol (git-upload-pack and git-receive-pack)
+/// written in Blood, serving repositories over plain HTTP or HTTPS with SHA-1 and SHA-256.
+Package {
+    name: "gitserver"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "git", source: .Git { url: "https://github.com/blood-os/blood.git", branch: "staging", path: "pkg/git" }, caps: [.Env, .Fs], allow_ffi: true }
+        Dep { name: "http", source: .Git { url: "https://github.com/blood-os/blood.git", branch: "staging", path: "pkg/http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+    ]
+    test_deps: [
+        Dep { name: "git.transport", source: .Git { url: "https://github.com/blood-os/blood.git", branch: "staging", path: "pkg/git/transport" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Git { url: "https://github.com/blood-os/blood.git", branch: "staging", path: "pkg/tls" }, caps: [.Fs] }
+    ]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Stdio, .Random, .Scheduler]
+    ffi: Ffi { symbols: [] }
+}

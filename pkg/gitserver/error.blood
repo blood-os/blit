@@ -1,0 +1,27 @@
+/// Shared types for `gitserver`: repository routing, smart HTTP endpoints, and errors.
+namespace gitserver
+
+/// The upload-pack service name.
+pub const SERVICE_UPLOAD_PACK: str = "git-upload-pack"
+
+/// The receive-pack service name.
+pub const SERVICE_RECEIVE_PACK: str = "git-receive-pack"
+
+/// Error type for server-side Git operations.
+@derive(Eq, Show)
+pub enum Error {
+    /// No repository exists at the requested path.
+    RepoNotFound
+    /// The request path or query was malformed.
+    BadRequest
+    /// The requested service is not enabled.
+    ServiceNotEnabled
+    /// A protocol error occurred.
+    Protocol
+    /// An object format mismatch between client and repository.
+    ObjectFormatMismatch
+    /// The push was rejected (non-fast-forward, missing object, or hook refusal).
+    Rejected { message: str }
+    /// Storage or object error.
+    Git { error: git.Error }
+}

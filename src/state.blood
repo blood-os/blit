@@ -1,0 +1,240 @@
+/// Blit repository metadata stored under `.git/blit/`: the working-copy commit and change ID,
+/// operation log, and helpers for change IDs and user identity.
+namespace blit
+
+/// Directory under `.git` holding Blit metadata.
+pub const BLIT_DIR: str = "blit"
+/// File under `.git/blit` holding the working-copy state as JSON.
+pub const STATE_FILE: str = "blit/state.json"
+/// File under `.git/blit` holding the operation log (one JSON object per line).
+pub const OP_LOG_FILE: str = "blit/oplog.jsonl"
+
+/// Private ref namespace where Blit keeps its working-copy commit.
+pub const REF_WC: str = "refs/blit/working-copy"
+
+/// Private ref namespace where Blit keeps the active operation head.
+pub const REF_OP_HEAD: str = "refs/blit/operation-head"
+
+/// Resolves `name` to an OID, returning `.None` when the ref is missing or unreadable.
+pub fn resolve_optional(repo: git.Repo, name: str) -> Option<git.Oid> needs { std.sys.Fs } {
+    try {
+        .Some(git.refs.resolve_ref(repo, name)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+/// Lists refs under `prefix`, returning an empty list when the repository cannot be read.
+pub fn list_refs_or_empty(repo: git.Repo, prefix: str) -> Vec<git.refs.Ref> needs { std.sys.Fs } {
+    try {
+        git.refs.list_refs(repo, prefix)?
+    } catch {
+        _ => [],
+    }
+}
+
+/// Persistent working-copy metadata. Mirrors jj's view: the working copy is a commit (`@`) with a
+/// stable change ID across rewrites, and a parent change ID it was created on.
+@derive(std.Json)
+pub struct State {
+    pub working_copy_commit: str = ""
+    pub working_copy_change_id: str = ""
+    pub parent_commit: str = ""
+    pub parent_change_id: str = ""
+    pub operation_count: u64 = 0u64
+    /// The bookmark (branch) the current chain is associated with, if any.
+    pub bookmark: str = ""
+    /// The working-copy commit's description (kept across snapshots).
+    pub description: str = ""
+}
+
+/// One operation record in the operation log.
+@derive(std.Json)
+pub struct OpRecord {
+    pub id: u64 = 0u64
+    pub kind: str = ""
+    pub description: str = ""
+    pub before_commit: str = ""
+    pub after_commit: str = ""
+    pub timestamp: i64 = 0i64
+}
+
+/// Empty default state.
+pub fn empty_state() -> State {
+    State {}
+}
+
+/// Reads `.git/blit/state.json`, or the empty state when absent/unreadable.
+pub fn read_state(repo: git.Repo) -> State needs { std.sys.Fs } {
+    let text_opt: Option<str> = git.read_git_file(repo.clone(), STATE_FILE)
+    let .Some(text) = text_opt else {
+        return empty_state()
+    }
+    try {
+        std.json.decode<State>(text)?
+    } catch {
+        _ => empty_state(),
+    }
+}
+
+/// Writes `.git/blit/state.json`.
+pub fn write_state(repo: git.Repo, state: State) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text: str = "${std.json.encode<State>(state)}\n"
+    git.write_git_file(repo, STATE_FILE, text)?
+}
+
+/// Appends an operation record to `.git/blit/oplog.jsonl` and returns the record ID used.
+pub fn append_op(repo: git.Repo, kind: str, description: str, before_commit: str, after_commit: str) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let existing: Vec<OpRecord> = read_ops(repo.clone())
+    let id: u64 = existing.len() + 1u64
+    let now: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let rec: OpRecord = OpRecord {
+        id, kind: kind.clone(), description: description.clone(),
+        before_commit: before_commit.clone(), after_commit: after_commit.clone(), timestamp: now,
+    }
+    let line: str = "${std.json.encode<OpRecord>(rec)}\n"
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let path: str = std.path.join_in(flavor, repo.git_dir.clone(), OP_LOG_FILE)
+    match (try std.path.parent(path.clone())) {
+        .Ok(parent) => {
+            let _ = try {
+                std.sys.Fs.make_dir_all(parent)?
+                true
+            } catch {
+                _ => false
+            }
+        },
+        .Err { .. } => (),
+    }
+    let old: str = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        _ => "",
+    }
+    let full: str = "${old}${line}"
+    let _ = try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(full).view_of())?
+        true
+    } catch {
+        _ => false
+    }
+    id
+}
+
+/// Reads every operation record from `.git/blit/oplog.jsonl` in order.
+pub fn read_ops(repo: git.Repo) -> Vec<OpRecord> needs { std.sys.Fs } {
+    let text_opt: Option<str> = git.read_git_file(repo, OP_LOG_FILE)
+    let .Some(text) = text_opt else {
+        return []
+    }
+    let out: Vec<OpRecord> = []
+    for line in text.split("\n") {
+        let trimmed: str = line.trim().clone()
+        if trimmed.len() == 0u64 {
+            continue
+        }
+        try {
+            let rec: OpRecord = std.json.decode<OpRecord>(trimmed)?
+            out.push(rec)
+        } catch {
+            _ => (),
+        }
+    }
+    out
+}
+
+/// Reverse-hex alphabet (`z` = 0 .. `k` = 15), as jj prints change IDs.
+pub const REVERSE_HEX: str = "zyxwvutsrqponmlk"
+
+/// Encodes raw bytes as jj-style reverse hex.
+pub fn reverse_hex(bytes: [u8]) -> str {
+    let out: str = ""
+    for b in bytes {
+        out.push_byte(REVERSE_HEX.byte(((b >> 4u8) & 0x0Fu8).to_u64()))
+        out.push_byte(REVERSE_HEX.byte((b & 0x0Fu8).to_u64()))
+    }
+    out
+}
+
+/// Generates a fresh 16-byte change ID as a 32-character reverse-hex string, seeded from OS
+/// randomness with a clock/pid fallback.
+pub fn new_change_id() -> str needs { std.sys.Random, std.sys.Clock } {
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(16u64)?
+    } catch {
+        _ => std.rand.stream_bytes(std.sys.Clock.now() ^ std.sys.Clock.wall().ns.to_u64(), 16u64),
+    }
+    reverse_hex(raw.view_of())
+}
+
+/// A stable synthetic change ID derived from a commit OID, matching jj's convention of
+/// reverse-bits of the trailing 16 bytes.
+pub fn synthetic_change_id(oid: git.Oid) -> str {
+    let n: u64 = oid.raw_len()
+    let start: u64 = if n > 16u64 { n - 16u64 } else { 0u64 }
+    let out: str = ""
+    let i: u64 = n
+    while i > start {
+        i -= 1u64
+        let b: u8 = reverse_bits(oid.byte(i))
+        out.push_byte(REVERSE_HEX.byte(((b >> 4u8) & 0x0Fu8).to_u64()))
+        out.push_byte(REVERSE_HEX.byte((b & 0x0Fu8).to_u64()))
+    }
+    out
+}
+
+priv fn reverse_bits(b: u8) -> u8 {
+    let x: u8 = b
+    x = ((x & 0xF0u8) >> 4u8) | ((x & 0x0Fu8) << 4u8)
+    x = ((x & 0xCCu8) >> 2u8) | ((x & 0x33u8) << 2u8)
+    (x >> 1u8) | (x << 7u8)
+}
+
+/// The user's name from config/environment (`BLIT_USER_NAME`/`GIT_AUTHOR_NAME` then `user.name`).
+pub fn user_name(repo: git.Repo) -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("BLIT_USER_NAME") is .Some(v) {
+        if v.len() > 0u64 {
+            return v
+        }
+    }
+    if std.sys.Env.var("GIT_AUTHOR_NAME") is .Some(v) {
+        if v.len() > 0u64 {
+            return v
+        }
+    }
+    let cfg: git.config.Config = git.repo_config(repo.clone())
+    if cfg.get("user", "", "name") is .Some(v) {
+        return v
+    }
+    "Blit User"
+}
+
+/// The user's email from config/environment.
+pub fn user_email(repo: git.Repo) -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("BLIT_USER_EMAIL") is .Some(v) {
+        if v.len() > 0u64 {
+            return v
+        }
+    }
+    if std.sys.Env.var("GIT_AUTHOR_EMAIL") is .Some(v) {
+        if v.len() > 0u64 {
+            return v
+        }
+    }
+    let cfg: git.config.Config = git.repo_config(repo.clone())
+    if cfg.get("user", "", "email") is .Some(v) {
+        return v
+    }
+    "blit@localhost"
+}
+
+/// Current time as a Git `Signature` for `repo`.
+pub fn signature(repo: git.Repo) -> git.object.Signature needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let ts: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let tz: i32 = try {
+        std.sys.Clock.zone_offset(std.sys.Clock.wall())?.to_i32()
+    } catch {
+        _ => 0i32,
+    }
+    git.object.Signature { name: user_name(repo.clone()), email: user_email(repo.clone()), timestamp: ts, tz_offset_min: tz / 60i32 }
+}

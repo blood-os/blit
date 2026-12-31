@@ -1,0 +1,252 @@
+/// Working-tree <-> Git tree conversion for Blit.
+///
+/// Snapshotting walks the working directory, honoring `.gitignore` and `.git/info/exclude` via
+/// `walk.Ignore`, hashes each file's content as a blob, and builds nested tree objects.
+/// Checking out removes files tracked by the old tree and writes the new tree's files.
+namespace blit
+
+/// Maximum bytes read for an ignore file (4 MiB, matching `git.status`).
+priv const MAX_IGNORE_BYTES: u64 = 4_194_304u64
+/// Maximum directory recursion depth while scanning the working tree.
+priv const MAX_WALK_DEPTH: u64 = 128u64
+
+/// Loads `<common_dir>/info/exclude` into `ig`.
+priv fn wt_load_exclude(common_dir: str, mut ig: walk.Ignore) needs { std.sys.Fs } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let p: str = std.path.join_in(flavor, std.path.join_in(flavor, common_dir, "info"), "exclude")
+    let raw: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded(p, MAX_IGNORE_BYTES)?)
+    } catch {
+        _ => .None,
+    }
+    if raw is .Some(b) {
+        let data: std.bytes.Bytes = raw ?? std.bytes.Bytes.new()
+        ig.add_bytes_tiered("", walk.BaseKind.UnderRoot, data.view_of(), walk.Tier.Exclude)
+    }
+}
+
+/// Loads a regular `<abs_dir>/.gitignore` into `ig` at base `rel_dir`.
+priv fn wt_load_gitignore(abs_dir: str, rel_dir: str, mut ig: walk.Ignore) needs { std.sys.Fs } {
+    let p: str = std.path.join_in(std.path.host_flavor(), abs_dir, ".gitignore")
+    let raw: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded_nofollow(p, MAX_IGNORE_BYTES)?)
+    } catch {
+        _ => .None,
+    }
+    if raw is .Some(b) {
+        let data: std.bytes.Bytes = raw ?? std.bytes.Bytes.new()
+        ig.add_bytes_tiered(rel_dir, walk.BaseKind.UnderRoot, data.view_of(), walk.Tier.Gitignore)
+    }
+}
+
+/// Snapshots the working tree at `repo.root` into Git objects, returning the root tree OID.
+/// Ignored files (`.gitignore`, `.git/info/exclude`) and `.git` are skipped.
+pub fn snapshot_worktree(repo: git.Repo) -> git.Oid needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fmt: git.ObjectFormat = try {
+        repo.object_format()?
+    } catch {
+        _ => git.ObjectFormat.Sha1,
+    }
+    let objects_dir: str = repo.objects_dir()
+    let ig: walk.Ignore = walk.Ignore.empty()
+    wt_load_exclude(repo.common_dir.clone(), mut ig)
+    let flat: Vec<git.tree.FlatEntry> = []
+    snapshot_dir(
+        repo.root.clone(), "", 0u64, mut ig, fmt, objects_dir.clone(), mut flat,
+    )?
+    git.tree.build_from_flat(objects_dir, fmt, flat.view_of())?
+}
+
+/// Recursively collects file entries under `abs_dir` (relative path `rel_dir`), loading nested
+/// `.gitignore` files and honoring ignore rules.
+priv fn snapshot_dir(
+    abs_dir: str,
+    rel_dir: str,
+    depth: u64,
+    mut ig: walk.Ignore,
+    fmt: git.ObjectFormat,
+    objects_dir: str,
+    mut out: Vec<git.tree.FlatEntry>,
+) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if depth > MAX_WALK_DEPTH {
+        return
+    }
+    let dir_entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(abs_dir.clone())?
+    } catch {
+        _ => return,
+    }
+    let has_gitignore: bool = false
+    for de in dir_entries {
+        if de.name == ".gitignore" && de.kind is std.sys.FileKind.File {
+            has_gitignore = true
+        }
+    }
+    let mark: (u64, u64) = ig.mark()
+    defer ig.rewind(mark)
+    if has_gitignore {
+        wt_load_gitignore(abs_dir.clone(), rel_dir.clone(), mut ig)
+    }
+    let is_win: bool = std.path.host_flavor() is std.path.PathFlavor.Windows
+    for de in dir_entries {
+        if de.name == ".git" || de.name == "." || de.name == ".." {
+            continue
+        }
+        let child_abs: str = wt_join(abs_dir.clone(), de.name.clone(), is_win)
+        let child_rel: str = if rel_dir.len() == 0u64 {
+            de.name.clone()
+        } else {
+            "${rel_dir}/${de.name}"
+        }
+        if de.kind is std.sys.FileKind.Dir {
+            if ig.ignored(child_rel.clone(), walk.EntryKind.Dir) {
+                continue
+            }
+            snapshot_dir(
+                child_abs, child_rel, depth + 1u64, mut ig, fmt, objects_dir.clone(), mut out,
+            )?
+        } else if de.kind is std.sys.FileKind.File {
+            if ig.ignored(child_rel.clone(), walk.EntryKind.File) {
+                continue
+            }
+            let content: Vec<u8> = try {
+                std.sys.Fs.read(child_abs.clone())?
+            } catch {
+                _ => continue,
+            }
+            let blob: git.Oid = git.object.write_blob(objects_dir.clone(), fmt, content.view_of())?
+            let mode: u32 = file_mode_mode(child_abs.clone())
+            out.push(git.tree.FlatEntry { path: child_rel, mode, oid: blob })
+        } else if de.kind is std.sys.FileKind.Symlink {
+            if ig.ignored(child_rel.clone(), walk.EntryKind.File) {
+                continue
+            }
+            let target: str = try {
+                std.sys.Fs.read_link(child_abs.clone())?
+            } catch {
+                _ => continue,
+            }
+            let blob: git.Oid = git.object.write_blob(objects_dir.clone(), fmt, std.bytes.of_str(target).view_of())?
+            out.push(git.tree.FlatEntry { path: child_rel, mode: git.object.MODE_SYMLINK, oid: blob })
+        }
+    }
+    ()
+}
+
+priv fn wt_join(dir: str, name: str, is_win: bool) -> str {
+    if dir.len() == 0u64 {
+        return name.clone()
+    }
+    let last: u8 = dir.byte(dir.len() - 1u64)
+    if last == '/' || (is_win && last == '\\') {
+        "${dir}${name}"
+    } else {
+        "${dir}/${name}"
+    }
+}
+
+/// Git tree mode for a working-tree file: `100755` when any execute bit is set, else `100644`.
+priv fn file_mode_mode(path: str) -> u32 needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        _ => .None,
+    }
+    if st is .Some(s) {
+        if (s.mode & 0o111u16) != 0u16 {
+            return git.object.MODE_EXEC
+        }
+    }
+    git.object.MODE_FILE
+}
+
+/// Replaces the working tree (minus `.git`) with the contents of `tree_oid`, removing files of
+/// `old_tree` first. `.git` is never touched; ignored/untracked files are left alone.
+pub fn checkout_tree(repo: git.Repo, old_tree: Option<git.Oid>, new_tree: git.Oid) -> () needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let store: git.object.Store = git.object.Store.open(repo.clone())?
+    if old_tree is .Some(old) {
+        // Remove files tracked by the old tree that are not in the new tree.
+        let old_flat: Vec<git.tree.FlatEntry> = git.tree.flatten(mut store, old)
+        let new_flat: Vec<git.tree.FlatEntry> = git.tree.flatten(mut store, new_tree)
+        let flavor: std.path.PathFlavor = std.path.host_flavor()
+        for e in old_flat {
+            let still_present: bool = for n in new_flat {
+                if n.path == e.path { break true }
+            } else { false }
+            if !still_present {
+                let abs: str = std.path.join_in(flavor, repo.root.clone(), e.path.clone())
+                let _ = try {
+                    std.sys.Fs.remove(abs.clone())?
+                    true
+                } catch {
+                    _ => false
+                }
+            }
+        }
+    }
+    git.tree.materialize(repo.root.clone(), mut store, new_tree)?
+}
+
+/// Lists files that differ between two tree OIDs (including additions and deletions), sorted by
+/// path, as `(path, kind)` where kind is `"A"`, `"D"` or `"M"`.
+pub fn diff_tree_summary(
+    store: git.object.Store, old_tree: Option<git.Oid>, new_tree: Option<git.Oid>,
+) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let st: git.object.Store = store.clone()
+    let diffs: Vec<git.diff.FileDiff> = try {
+        git.diff.diff_trees(mut st, old_tree, new_tree, git.diff.TreeDiffOptions.default())?
+    } catch {
+        _ => return out
+    }
+    for d in diffs {
+        let kind: str = match d.kind {
+            git.diff.DeltaKind.Added => "A",
+            git.diff.DeltaKind.Deleted => "D",
+            git.diff.DeltaKind.Modified | git.diff.DeltaKind.TypeChanged => "M",
+        }
+        out.push((d.path.clone(), kind.clone()))
+    }
+    out
+}
+
+/// Formats a unified diff patch between two trees (or a tree and nothing) for changed files,
+/// using `git.diff.format_file_patch`.
+pub fn diff_tree_patch(
+    store: git.object.Store, old_tree: Option<git.Oid>, new_tree: Option<git.Oid>, context: u64,
+) -> Vec<u8> needs { std.sys.Fs } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let st: git.object.Store = store.clone()
+    let mut_st: git.object.Store = store.clone()
+    let diffs: Vec<git.diff.FileDiff> = try {
+        git.diff.diff_trees(mut mut_st, old_tree, new_tree, git.diff.TreeDiffOptions.default())?
+    } catch {
+        _ => return []
+    }
+    for d in diffs {
+        let old_data: Vec<u8> = if d.old_oid is .Some(o) {
+            try {
+                st.read_blob(o)?
+            } catch {
+                _ => []
+            }
+        } else {
+            []
+        }
+        let new_data: Vec<u8> = if d.new_oid is .Some(o) {
+            try {
+                st.read_blob(o)?
+            } catch {
+                _ => []
+            }
+        } else {
+            []
+        }
+        let patch: std.bytes.Bytes = git.diff.format_file_patch(
+            d.path.clone(), d.old_mode, d.new_mode, d.old_oid, d.new_oid,
+            old_data.view_of(), new_data.view_of(), context,
+        )
+        out.push_bytes(patch.view_of())
+    }
+    out.into_vec()
+}

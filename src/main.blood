@@ -1,0 +1,241 @@
+/// `blit`: a Git-compatible version control system with a `jj`-style CLI, built in Blood.
+///
+/// Commands:
+///   blit init [--sha256] [path]       Initialize a repository
+///   blit status                        Show working-copy changes (snapshots first)
+///   blit log [--limit N]              Show commit history
+///   blit show [rev]                   Show a commit and its diff
+///   blit diff [--from REV] [--to REV] Show a diff between two revisions
+///   blit new [message]                Create a new empty working-copy commit on top
+///   blit describe [message]           Set the working-copy description (or edit it)
+///   blit commit [-m message]          Finalize the working copy and start a new one
+///   blit edit <rev>                   Make `rev` the working copy
+///   blit abandon [rev]                Abandon a commit (default: parent of @)
+///   blit bookmark <create|set|move|delete|list> [name] [rev]
+///   blit git clone <url> [dir]        Clone over smart HTTP(S)
+///   blit git fetch [remote]           Fetch over smart HTTP(S)
+///   blit git push [remote] [branch]   Push over smart HTTP(S)
+///   blit git remote <add|list|remove> [name] [url]
+///   blit git init [--sha256] [path]   Same as `blit init`
+///   blit root                          Print the repository root
+///   blit op log                        Show the operation log
+///   blit undo                          Undo the last operation
+///   blit version                       Print the version
+namespace blit
+
+@derive(cli.Command)
+priv struct Cli {
+    @cli.Command(help: "Print this help and exit")
+    help: bool,
+    @cli.Command(short: "V", help: "Print the version and exit")
+    version: bool,
+    cmd: Cmd,
+}
+
+@derive(cli.Command)
+priv enum Cmd {
+    @cli.Command(help: "Initialize a new repository")
+    Init {
+        @cli.Command(help: "Use the SHA-256 object format")
+        sha256: bool,
+        @cli.Command(positional: true, value_name: "PATH", help: "Directory to initialize (default: current)")
+        path: Option<str>,
+    },
+    @cli.Command(help: "Show working-copy changes")
+    Status,
+    @cli.Command(help: "Show commit history")
+    Log {
+        @cli.Command(last_wins: true, value_name: "N", help: "Maximum number of commits")
+        limit: Option<u64>,
+    },
+    @cli.Command(help: "Show a commit with its diff")
+    Show {
+        @cli.Command(positional: true, value_name: "REV", help: "Revision (default: @)")
+        rev: Option<str>,
+    },
+    @cli.Command(help: "Diff two revisions")
+    Diff {
+        @cli.Command(last_wins: true, value_name: "REV", help: "Old revision")
+        from: Option<str>,
+        @cli.Command(last_wins: true, value_name: "REV", help: "New revision")
+        to: Option<str>,
+    },
+    @cli.Command(help: "Create a new empty commit on top of the working copy")
+    New {
+        @cli.Command(positional: true, value_name: "MESSAGE", help: "Initial description")
+        message: Option<str>,
+    },
+    @cli.Command(help: "Set the working-copy description")
+    Describe {
+        @cli.Command(positional: true, value_name: "MESSAGE", help: "Description text")
+        message: Option<str>,
+    },
+    @cli.Command(help: "Finalize the working copy and start a new one")
+    Commit {
+        @cli.Command(short: "m", last_wins: true, value_name: "MESSAGE", help: "Description for the commit")
+        message: Option<str>,
+    },
+    @cli.Command(help: "Make a revision the working copy")
+    Edit {
+        @cli.Command(positional: true, value_name: "REV", help: "Revision to edit")
+        rev: str,
+    },
+    @cli.Command(help: "Abandon a commit")
+    Abandon {
+        @cli.Command(positional: true, value_name: "REV", help: "Revision to abandon")
+        rev: Option<str>,
+    },
+    @cli.Command(help: "Manage bookmarks (branches)")
+    Bookmark {
+        @cli.Command(positional: true, value_name: "ACTION", help: "create|set|move|delete|list")
+        action: Option<str>,
+        @cli.Command(positional: true, value_name: "NAME", help: "Bookmark name")
+        name: Option<str>,
+        @cli.Command(positional: true, value_name: "REV", help: "Target revision")
+        rev: Option<str>,
+    },
+    @cli.Command(help: "Git interoperability commands")
+    Git {
+        @cli.Command(positional: true, value_name: "SUBCOMMAND", help: "clone|init|fetch|push|remote")
+        sub: str,
+        @cli.Command(positional: true, value_name: "ARGS", help: "Subcommand arguments")
+        args: Vec<str>,
+        @cli.Command(help: "Use SHA-256 for init")
+        sha256: bool,
+    },
+    @cli.Command(help: "Print the repository root")
+    Root,
+    @cli.Command(help: "Operation log commands")
+    Op {
+        @cli.Command(positional: true, value_name: "SUBCOMMAND", help: "log")
+        sub: Option<str>,
+    },
+    @cli.Command(help: "Undo the last operation")
+    Undo,
+    @cli.Command(help: "Print the version")
+    Version,
+}
+
+/// Joins positional words with single spaces.
+priv fn join_words(words: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0..words.len() {
+        if i > 0u64 {
+            out.push(" ")
+        }
+        out.push(words[i])
+    }
+    out
+}
+
+/// Dispatches a parsed command line.
+pub fn run_cli(c: Cli) -> u8 needs {
+    http.Client, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock,
+    std.sys.Random, std.sys.Process,
+} {
+    match c.cmd {
+        Cmd.Init { sha256, path } => cmd_init(sha256, path ?? ""),
+        Cmd.Status => cmd_status(),
+        Cmd.Log { limit } => cmd_log(limit ?? 0u64),
+        Cmd.Show { rev } => cmd_show(rev ?? ""),
+        Cmd.Diff { from, to } => cmd_diff(from ?? "", to ?? ""),
+        Cmd.New { message } => cmd_new(message ?? ""),
+        Cmd.Describe { message } => cmd_describe(message ?? ""),
+        Cmd.Commit { message } => cmd_commit(message ?? ""),
+        Cmd.Edit { rev } => cmd_edit(rev),
+        Cmd.Abandon { rev } => cmd_abandon(rev ?? ""),
+        Cmd.Bookmark { action, name, rev } => cmd_bookmark(action ?? "", name ?? "", rev ?? ""),
+        Cmd.Git { sub, args, sha256 } => cmd_git(sub, args, sha256),
+        Cmd.Root => cmd_root(),
+        Cmd.Op { sub } => if sub is .Some("log") { cmd_op_log() } else {
+            std.sys.Stdio.eprintln("Error: usage: blit op log")
+            1u8
+        },
+        Cmd.Undo => cmd_undo(),
+        Cmd.Version => cmd_version(),
+    }
+}
+
+/// Routes `blit git <sub> <args...>`.
+pub fn cmd_git(sub: str, args: Vec<str>, sha256: bool) -> u8 needs {
+    http.Client, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock,
+    std.sys.Random, std.sys.Process,
+} {
+    if sub == "clone" {
+        let url: str = if args.len() > 0u64 { args[0].clone() } else { "" }
+        let dir: str = if args.len() > 1u64 { args[1].clone() } else { "" }
+        return cmd_git_clone(url, dir)
+    }
+    if sub == "init" {
+        let path: str = if args.len() > 0u64 { args[0].clone() } else { "" }
+        return cmd_git_init(sha256, path)
+    }
+    if sub == "fetch" {
+        let remote: str = if args.len() > 0u64 { args[0].clone() } else { "" }
+        return cmd_git_fetch(remote)
+    }
+    if sub == "push" {
+        let remote: str = if args.len() > 0u64 { args[0].clone() } else { "" }
+        let branch: str = if args.len() > 1u64 { args[1].clone() } else { "" }
+        return cmd_git_push(remote, branch)
+    }
+    if sub == "remote" {
+        let action: str = if args.len() > 0u64 { args[0].clone() } else { "" }
+        let name: str = if args.len() > 1u64 { args[1].clone() } else { "" }
+        let url: str = if args.len() > 2u64 { args[2].clone() } else { "" }
+        return cmd_git_remote(action, name, url)
+    }
+    std.sys.Stdio.eprintln("Error: unknown git subcommand: ${sub}")
+    1u8
+}
+
+/// Whether the parse error is a missing subcommand (which shows help, like jj).
+priv fn needs_help_on_missing(u: cli.Usage) -> bool {
+    if u.kind is .Error { .. } {
+        let msg: str = u.message.clone()
+        if std.text.contains(msg, "requires a subcommand") {
+            return true
+        }
+    }
+    false
+}
+
+/// Prints long help to stdout and returns exit code 0.
+priv fn show_help() -> u8 needs { std.sys.Stdio } {
+    let spec: cli.Spec = cli.with_version(cli.describe<Cli>("blit"), VERSION)
+    let missing: cli.Usage = cli.Usage {
+        message: cli.help(spec, cli.ROOT_CMD, cli.HelpLevel.Long),
+        usage: cli.usage(spec, cli.ROOT_CMD),
+        code: 0u8,
+        kind: cli.UsageKind.Help { level: cli.HelpLevel.Long },
+    }
+    cli.report(move missing)
+}
+
+/// Main entry point.
+pub fn main() -> u8 {
+    provide { http.Client.Host, tls.Unaudited } {
+        std.sys.Process.ignore_sigpipe()
+        provide { std.sys.FsSys } {
+            let words: Vec<str> = std.os.args()
+            if words.len() == 1u64 && (words[0] == "--version" || words[0] == "-V") {
+                return cmd_version()
+            }
+            let c: Cli = try { cli.parse_versioned<Cli>("blit", VERSION, words)? } catch {
+                u => {
+                    if needs_help_on_missing(u.clone()) {
+                        return show_help()
+                    }
+                    return cli.report(u)
+                },
+            }
+            if c.version {
+                return cmd_version()
+            }
+            if c.help {
+                return show_help()
+            }
+            run_cli(c)
+        }
+    }
+}
